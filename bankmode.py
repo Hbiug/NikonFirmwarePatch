@@ -12,6 +12,7 @@ import binascii
 import json
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -27,7 +28,25 @@ STOCK_EG_SHA = 'f85e0138e2f5e660ece8560de62e0d12cb795e0e14983e50f20b61dce906c46c
 PRECAPTURE_RECIPE = Path(__file__).resolve().parent / 'resources/precapture-v0.4.0.json'
 
 
-def add_precapture(img, eg):
+# --lossless-he: v0.4.0 encodes RAW recording "lossless compressed" (1) at HE* in C15/C30 (its HN14; v0.3.0 used HE).
+# The reviewed code tests "HE* or lossless" as (item & ~2) == 1 in four places (Tenc request, E size, ready margin,
+# remaining-count payload); `and wN, wN, #0xfffffffd` -> `eor wN, wN, #2` makes each test item == 3 (HE* only), so
+# lossless stays on the stock HE path, like HE (4) and like the source's own NEG_LOSSLESS_HE variant.
+LOSSLESS_HE_WORDS = {0x409F0D04: (0x121E794A, 0x521F014A), 0x409F0DD4: (0x121E7908, 0x521F0108),
+                     0x409F0E94: (0x121E7929, 0x521F0129), 0x409F1738: (0x121E7A10, 0x521F0210)}
+PRECAPTURE_CODE_VA = 0x409F0000
+
+
+def lossless_he(code):
+    out = bytearray(code)
+    for at, (old, new) in LOSSLESS_HE_WORDS.items():
+        o = at - PRECAPTURE_CODE_VA
+        require(struct.unpack_from('<I', out, o)[0] == old, f'pre-capture code word {at:#x} is not the reviewed one')
+        struct.pack_into('<I', out, o, new)
+    return bytes(out)
+
+
+def add_precapture(img, eg, he_for_lossless=False):
     """The toolkit v0.4.0 pre-capture (part of its photo-tools group): reviewed code bytes and reviewed edit list
     (resources/precapture-v0.4.0.json, taken from the v0.4.0 toolkit's compiled.json and combinations.json)."""
     from z8precapture_v040.patcher import edits
@@ -46,12 +65,19 @@ def add_precapture(img, eg):
     mine = [dict(offset=hex(e['offset']), bytes=len(e['new']), purpose=e['purpose'],
                  old_sha256=sha(eg[e['offset']:e['offset'] + len(e['new'])]), new_sha256=sha(e['new'])) for e in rows]
     require(mine == recipe['edits'], 'Pre-capture edits differ from the reviewed v0.4.0 recipe')
+    if he_for_lossless:
+        rows = edits(lossless_he(code), recipe['symbols'])
+        require([(e['offset'], len(e['new'])) for e in rows] == [(int(r['offset'], 16), r['bytes']) for r in recipe['edits']],
+                'Pre-capture windows moved')
     for e in rows:
         require(all(not (e['offset'] < o['end'] and o['offset'] < e['offset'] + len(e['new'])) for o in img.edits),
                 f'Pre-capture edit {e["offset"]:#x} overlaps a menu-bank edit')
-        img.put(e['offset'], e['new'], 'precapture: ' + e['purpose'])
+        img.put(e['offset'], e['new'], 'precapture: ' + e['purpose'] +
+                (' (lossless -> HE: 4 words)' if he_for_lossless and e['purpose'] == 'pre-capture code' else ''))
     return dict(code_sha256=recipe['code']['sha256'], code_bytes=len(code), edits=len(rows),
-                recipe='toolkit v0.4.0 pre-capture (photo-tools group)')
+                recipe='toolkit v0.4.0 pre-capture (photo-tools group)',
+                lossless='HE' if he_for_lossless else 'HE* (v0.4.0)',
+                lossless_he_words=[hex(a) for a in LOSSLESS_HE_WORDS] if he_for_lossless else [])
 
 
 PIXELSHIFT_RECIPE = Path(__file__).resolve().parent / 'resources/pixelshift-v0.4.0.json'
@@ -89,7 +115,7 @@ def add_pixelshift(img, eg, strings):
                 strings=list(range(3142, 3147)), recipe='toolkit v0.4.0 pixel shift (photo-tools group)')
 
 
-def build(eg, version, tag, precapture=False, pixelshift=False):
+def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=False):
     require(len(eg) == 81807711 and sha(eg) == STOCK_EG_SHA, 'Incompatible input: exact original C3.11 EG required')
     require(re.fullmatch(r'[a-z][0-9]', tag), 'Tag must be a lowercase letter and digit')
     public = public_words(version)
@@ -99,7 +125,7 @@ def build(eg, version, tag, precapture=False, pixelshift=False):
     strings = shared.Strings()
     img, detail = bp.build_main(eg, strings)
     if precapture:
-        detail['precapture'] = add_precapture(img, eg)
+        detail['precapture'] = add_precapture(img, eg, lossless_he_)
     if pixelshift:
         detail['pixelshift'] = add_pixelshift(img, eg, strings)
     detail['shared_strings'] = strings.emit(img)
@@ -132,6 +158,8 @@ def main():
     ap.add_argument('--tag', default='b0', help='Internal revision suffix: lowercase letter plus digit (default b0)')
     ap.add_argument('--precapture', action='store_true',
                     help="Also add the toolkit v0.4.0 RAW pre-capture (needs resources/precapture-v0.4.0.bin, see README)")
+    ap.add_argument('--lossless-he', action='store_true',
+                    help='With --precapture: RAW recording "lossless compressed" records HE in C15/C30 (v0.4.0: HE*)')
     ap.add_argument('--pixelshift', action='store_true',
                     help="Also add the toolkit v0.4.0 in-camera pixel-shift merge (needs resources/pixelshift-v0.4.0.bin and "
                          "resources/pixelshift-af-v0.4.0.bin, see README)")
@@ -142,7 +170,8 @@ def main():
     data = a.firmware.read_bytes()
     require_official_input(data)
     package = Package(data)
-    eg, report = build(package.eg, a.version, a.tag, a.precapture, a.pixelshift)
+    require(a.precapture or not a.lossless_he, '--lossless-he needs --precapture')
+    eg, report = build(package.eg, a.version, a.tag, a.precapture, a.pixelshift, a.lossless_he)
     module_name = 'eg2070_' + a.version.replace('.', '') + a.tag + '.bi'
     packet, checked = package.replace_eg(eg, module_name)
     name = 'Z_8_' + a.version.replace('.', '') + '.bin'

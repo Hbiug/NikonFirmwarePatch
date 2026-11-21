@@ -103,6 +103,12 @@ With version 04.20 and tag f1 the output is `Z_8_0420.bin`, SHA-256 `fd6c9d2be46
 
 With version 04.20 and tag f2 the output is `Z_8_0420.bin`, SHA-256 `5233736a83472025d0782b543daa7975f17265d9aaab1136efee324c33cb84f7`.
 
+### Lossless as HE in C15/C30 (f3, `--lossless-he`)
+
+v0.4.0 records RAW recording "lossless compressed" at HE★ in C15/C30 (its HN14; v0.3.0 recorded HE). `--lossless-he` (with `--precapture`) makes lossless record **HE** instead; HE★ and HE are unchanged. The reviewed code tests "HE★ or lossless" as `(item & ~2) == 1` in four places (Tenc request 0x409F0D04, E buffer size 0x409F0DD4, ready margin 0x409F0E94, remaining-count payload 0x409F1738): each `and wN, wN, #0xfffffffd` becomes `eor wN, wN, #2`, i.e. `item == 3`, the same rule as the source's own `NEG_LOSSLESS_HE` variant (v0.3.0 behaviour). Nothing is recompiled: the other 33,901 bytes of the code are the reviewed ones. The only other read of the item stores it in the frame's diagnostic record. `verify_bankmode.py --lossless-he` accepts exactly these four words (and the reviewed code everywhere else); f3 differs from f2 only in these 16 bytes and the checksum. Not camera-tested.
+
+With version 04.20, tag f3 and `--precapture --lossless-he --pixelshift` the output is `Z_8_0420.bin`, SHA-256 `fe339c074f8a303416264cdd9b70ef50922cb923edb3a83efe7f9f9a601f8951`.
+
 | Pixel shift merge row | |
 |---|---|
 | <img src="images/bankmode-pixelshift-row.png" width="420" alt="Photo shooting menu with the Pixel shift merge row" /> | |

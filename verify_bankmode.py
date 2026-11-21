@@ -183,14 +183,25 @@ def disasm(raw, va):
     return rows
 
 
-def precapture_windows(eg0, eg1):
+LOSSLESS_HE_WORDS = {0x409F0D04: (0x121E794A, 0x521F014A), 0x409F0DD4: (0x121E7908, 0x521F0108),
+                     0x409F0E94: (0x121E7929, 0x521F0129), 0x409F1738: (0x121E7A10, 0x521F0210)}
+
+
+def precapture_windows(eg0, eg1, lossless_he=False):
     """--precapture: the toolkit v0.4.0 pre-capture edits (resources/precapture-v0.4.0.json, from the v0.4.0 toolkit's
     combinations.json): each window must hold exactly the reviewed bytes (old and new SHA-256)."""
     recipe = json.loads((Path(__file__).resolve().parent / 'resources/precapture-v0.4.0.json').read_text())
     out = {}
     for row in recipe['edits']:
         at, n = int(row['offset'], 16), row['bytes']
-        require(sha(eg0[at:at + n]) == row['old_sha256'] and sha(eg1[at:at + n]) == row['new_sha256'],
+        got = bytearray(eg1[at:at + n])
+        if lossless_he and row['purpose'] == 'pre-capture code':
+            # exactly the four "HE* or lossless" tests changed to "HE* only"; everything else the reviewed code
+            for va_, (old, new) in LOSSLESS_HE_WORDS.items():
+                o = va_ - BASE - at
+                require(0 <= o < n and struct.unpack_from('<I', got, o)[0] == new, f'lossless-HE word {va_:#x}')
+                struct.pack_into('<I', got, o, old)
+        require(sha(eg0[at:at + n]) == row['old_sha256'] and sha(bytes(got)) == row['new_sha256'],
                 f'pre-capture window {at:#x} differs from the reviewed recipe')
         out[f'pre-capture {at:#x}'] = (at, n)
     return out
@@ -209,7 +220,7 @@ def pixelshift_windows(eg0, eg1):
     return out
 
 
-def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False):
+def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False, lossless_he=False):
     require_official_input(stock_raw)
     ref, new = Package(stock_raw), Package(out_raw)
     require(len(new.eg) == len(ref.eg) and binascii.crc_hqx(new.eg, 0) == 0, 'EG length or CRC')
@@ -220,7 +231,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False)
     ident = f'{version}.{tag}'.encode()
     require(eg1[0x14EAA90:0x14EAA98] == ident and eg1[len(eg1) - 11:len(eg1) - 3] == ident, 'identity text')
     allowed = windows(version, tag, len(eg1), eg0)
-    pc = precapture_windows(eg0, eg1) if precapture else {}
+    pc = precapture_windows(eg0, eg1, lossless_he) if precapture else {}
     pc.update(pixelshift_windows(eg0, eg1) if pixelshift else {})
     require(not any(a < s + n and s < a + m for a, m in pc.values() for s, n in allowed.values()),
             'pre-capture window overlaps a menu-bank window')
@@ -750,7 +761,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False)
             require(a0 in reach, f'parameter page: {e0:#x} action never reaches stock {a0:#x}')
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
-    return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
+    return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
                 gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
 
 
@@ -762,9 +773,10 @@ def main():
     ap.add_argument('--tag', required=True)
     ap.add_argument('--precapture', action='store_true', help='the output includes the toolkit pre-capture feature')
     ap.add_argument('--pixelshift', action='store_true', help='the output includes the toolkit pixel-shift merge')
+    ap.add_argument('--lossless-he', action='store_true', help='with --precapture: built with --lossless-he')
     a = ap.parse_args()
-    print(json.dumps(verify(a.stock.read_bytes(), a.output.read_bytes(), a.version, a.tag, a.precapture, a.pixelshift),
-                     indent=2))
+    print(json.dumps(verify(a.stock.read_bytes(), a.output.read_bytes(), a.version, a.tag, a.precapture, a.pixelshift,
+                            a.lossless_he), indent=2))
 
 
 if __name__ == '__main__':

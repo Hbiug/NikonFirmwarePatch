@@ -43,11 +43,11 @@ Expected output with these arguments: `Z_8_0420.bin`, SHA-256 `8ae3523b48b983e1d
 **With the toolkit's RAW pre-capture and pixel-shift merge (v0.4.0)** (C15/C30 HE/HE★ RAW and pre-capture in FX and DX, see the v0.4.0 [RAW/pre-capture guide](https://github.com/XinmiaoZhao/NikonFirmwarePatch/blob/v0.4.0/docs/raw-precapture.md); Photo shooting menu › Pixel shift merge, see the v0.4.0 [pixel-shift guide](https://github.com/XinmiaoZhao/NikonFirmwarePatch/blob/v0.4.0/docs/pixelshift.md)): from the [v0.4.0 toolkit ZIP](https://github.com/XinmiaoZhao/NikonFirmwarePatch/releases/download/v0.4.0/NikonFirmwarePatch-v0.4.0-toolkit.zip) copy `resources/precapture.bin`, `resources/pixelshift.bin` and `resources/pixelshift-af.bin` to `resources/precapture-v0.4.0.bin`, `resources/pixelshift-v0.4.0.bin` and `resources/pixelshift-af-v0.4.0.bin`, then
 
 ```sh
-python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag f2 --precapture --pixelshift --output build/bank-photo
-python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag f2 --precapture --pixelshift
+python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag f3 --precapture --lossless-he --pixelshift --output build/bank-photo
+python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag f3 --precapture --lossless-he --pixelshift
 ```
 
-Expected: SHA-256 `5233736a83472025d0782b543daa7975f17265d9aaab1136efee324c33cb84f7` (with `--precapture` alone, tag f1: `fd6c9d2be4691b70b3c9ff99149e4e5f73f556d6a5c96ba281d0fff2111963b5`). The combination itself has not been tested on a camera (see [docs/menu-bank.md](docs/menu-bank.md#with-the-toolkits-pixel-shift-merge-f2-toolkit-v040)). Requirements, the test harness and details: [docs/menu-bank.md](docs/menu-bank.md). The repository contains source only: no Nikon firmware, patched firmware or extracted firmware data. Obtain the official input from [Nikon](https://downloadcenter.nikonimglib.com/en/download/fw/606.html).
+Expected: SHA-256 `fe339c074f8a303416264cdd9b70ef50922cb923edb3a83efe7f9f9a601f8951`. `--lossless-he` makes RAW recording "lossless compressed" record HE in C15/C30 instead of v0.4.0's HE★. Without it (tag f2): `5233736a83472025d0782b543daa7975f17265d9aaab1136efee324c33cb84f7`; `--precapture` alone (tag f1): `fd6c9d2be4691b70b3c9ff99149e4e5f73f556d6a5c96ba281d0fff2111963b5`. The combination itself has not been tested on a camera (see [docs/menu-bank.md](docs/menu-bank.md#with-the-toolkits-pixel-shift-merge-f2-toolkit-v040)). Requirements, the test harness and details: [docs/menu-bank.md](docs/menu-bank.md). The repository contains source only: no Nikon firmware, patched firmware or extracted firmware data. Obtain the official input from [Nikon](https://downloadcenter.nikonimglib.com/en/download/fw/606.html).
 
 ---
 
