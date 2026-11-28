@@ -20,6 +20,9 @@ Focus shift shooting
 Interval timer (e0, not camera-tested)
 - **Intervals below 1 s**: Photo shooting menu › Interval timer shooting › Interval accepts **00:00'00"** (shoot as fast as the camera allows) and **0.1 s to 0.9 s** in 0.1 s steps (stock: 1 s minimum, plus a 0.5 s step hidden in the firmware). Set hours and minutes to 00, then go below 01 in the seconds column; the row shows 00:00'00.N". See [Interval timer below 1 s](#interval-timer-below-1-s-e0).
 
+Storage folder (g0, not camera-tested)
+- **Name folders by date**: Photo shooting menu › Storage folder gets a fourth row; OK switches it ON / OFF. With it ON, the first shot of each day goes into a new folder: the next free folder number with the day as its name, e.g. `101NOV28`, then `102NOV29` the next day. See [One folder per day](#one-folder-per-day-g0).
+
 Framing grid
 - **Custom frame**: Custom Settings > Grid type (photo) gets a sixth entry. Its page sets a **crop factor** from 1.00x to 1.50x (0.05 steps) and an **aspect ratio X:Y** (1–99 each; default 1.00x 3:2 = the whole frame). Live view draws the largest X:Y rectangle centred in the crop area. OK starts / ends editing a value, up / down / the dials change it, back stores it.
 
@@ -29,6 +32,7 @@ Framing grid
 - The menu-bank changes were used on a camera during development (a link defect found there was fixed).
 - The focus shift additions (end point, frame estimate, current focus distance, i-menu start) and the Custom frame grid have been **tested on the camera and work**. They were also checked offline (independent verifier, instruction-level harness, menus in a QEMU emulator).
 - **e0 interval timer below 1 s: not tested on a camera.** Checked offline only: verifier, an instruction-level harness of the changed firmware routines, and the Interval page in the emulator (0.0 / 0.1 / 0.2 s steps, OK stores 0.1 s and 0 s, the page reopens on the stored 0.1 s, 01:00'00" still shows the stock form). The emulator cannot run a real interval series (its clock is not set).
+- **g0 one folder per day: not tested on a camera.** Checked offline: verifier, instruction-level harness (22 checks, the stock image is detected), and the Storage folder page in the emulator (the row, OK toggles OFF → ON → OFF → ON). A shot could not be taken in the emulator in this session (see the g0 section).
 - A test raising Multiple exposure above 10 shots froze the camera ("busy") and was reverted; it is not in the current build.
 
 ## Build and verify
@@ -79,6 +83,39 @@ Notes
 - "Interval priority" still checks the interval against the exposure and refuses settings it cannot keep.
 
 Firmware sites (all in 3.11 addresses): page step 0x405EB7F8, OK handler 0x405EBB14 / 0x405EBB28 / 0x405EBB34, Interval row text 0x405F5008..0x405F5024 (sub-second form only with hours and minutes at 0), start check 0x40FB2220, shot timing 0x40FBDEFC and 0x40FBDF5C, time to next shot 0x40FCAD3C (guard code after the Custom frame code in the GUI area). The harness `tests/interval_harness` runs the changed routines from the built image under QEMU with stubs for what they call (25 checks); run against the official image it detects the stock behaviour, including the endless loop.
+
+## One folder per day (g0)
+
+Photo shooting menu › **Storage folder** › **Name folders by date** (new fourth row, under *Select folder from list*). OK switches it ON / OFF; the setting is global (not per bank) and survives power-off like the menu-bank switch (padding byte after item WbMovieSameStill; factory reset = OFF).
+
+With it ON, at each still release the camera compares today's date, as `MMMDD` (`NOV28`), with the folder name setting (the five characters that *Rename* sets and that new folders get). When they differ (first shot of a new day), it
+1. sets the folder name setting to `MMMDD`, and
+2. runs the camera's own "new folder" step (the one the interval timer's *Starting storage folder › New folder* uses): the next free folder number.
+
+The stock code then creates the folder when the first file is written, so the result is `101NOV28/DSC_0001.NEF`, `102NOV29/…`. Nothing is created on days without shots; no other state is kept (the comparison is with the name).
+
+- **Folder names.** DCF (the card folder standard the camera follows) requires three digits 100–999 plus exactly five characters (A–Z, 0–9, _). So the name is `NNN` + `MMMDD`; a fully numeric `26_11_28` is not possible, and the year is not part of the name.
+- **Which shots.** The hook is the stock still-release folder check (`0x4086A0CC`, "room for N files in the current folder", followed by the stock next-folder step when full), called from the two single / continuous release paths and the focus shift start. Whether the interval timer, RAW pre-capture and pixel-shift shooting pass through it was not traced. **Video recording is not covered**: no movie path calling this check was found.
+- **Clock not set**: nothing happens. **Folder 999** (no next number): nothing happens (stock limit).
+- **Select folder from list / by number** still work, but with the switch ON the next shot on a day whose name differs from the selected folder's moves on to a new folder. Turn the switch OFF to keep shooting into an older folder.
+- **File numbers** continue across folders (stock behaviour when the camera moves to a new folder; *File number sequence* settings apply as usual).
+
+Build (on top of f3, see below):
+
+```sh
+python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag g0 --precapture --lossless-he --pixelshift --output build/bank-photo
+python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag g0 --precapture --lossless-he --pixelshift
+python tests/daily_folder_harness/run.py build/bank-photo/Z_8_0420.bin --qemu /path/to/qemu-system-aarch64
+python tests/daily_folder_harness/run.py /path/to/Z_8_0311.bin --stock --qemu /path/to/qemu-system-aarch64   # must detect stock
+```
+
+Expected output: `Z_8_0420.bin`, SHA-256 `7c66f4be8e6c77323627f3566dfb53cfadafbd2507d3255021f5c3bf92ab648f`. Without the toolkit features (`--tag g0` only): `e372b515b632e7eb715e3141034ee402b7f5ce58196be99c27c3cd0fada0408e`; with `--precapture` only: `957ad71feeb523c315c1f3f3f8b896d2490a0b61ba16780b7ff4b9ce0cb88170`.
+
+**String fix in g0.** In f2 / f3 this patch's menu strings used ids 3137.., which overlap the toolkit's pixel-shift ids 3142..3146: in those builds the *Save current settings to bank* option read "Pixel shift merge" and four focus shift texts (*Focus end point*, *Clear end point*, the slider legend and an empty guide) were replaced by pixel-shift texts. From g0 this patch's strings start at 3153, after every toolkit feature's ids.
+
+| Storage folder page | |
+|---|---|
+| <img src="images/bankmode-daily-folder-row.png" width="420" alt="Storage folder page with the Name folders by date row" /> | |
 
 ## With the toolkit's RAW pre-capture (f1, toolkit v0.4.0)
 
