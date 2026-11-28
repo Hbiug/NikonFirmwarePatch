@@ -32,7 +32,7 @@ Framing grid
 - The menu-bank changes were used on a camera during development (a link defect found there was fixed).
 - The focus shift additions (end point, frame estimate, current focus distance, i-menu start) and the Custom frame grid have been **tested on the camera and work**. They were also checked offline (independent verifier, instruction-level harness, menus in a QEMU emulator).
 - **e0 interval timer below 1 s: not tested on a camera.** Checked offline only: verifier, an instruction-level harness of the changed firmware routines, and the Interval page in the emulator (0.0 / 0.1 / 0.2 s steps, OK stores 0.1 s and 0 s, the page reopens on the stored 0.1 s, 01:00'00" still shows the stock form). The emulator cannot run a real interval series (its clock is not set).
-- **g0 one folder per day: not tested on a camera.** Checked offline: verifier, instruction-level harness (22 checks, the stock image is detected), and the Storage folder page in the emulator (the row, OK toggles OFF → ON → OFF → ON). A shot could not be taken in the emulator in this session (see the g0 section).
+- **g0 one folder per day: not tested on a camera.** Checked offline: verifier, instruction-level harness (22 checks, the stock image is detected), and the Storage folder page in the emulator (the row, OK toggles OFF → ON → OFF → ON). A shot could not be taken in the emulator (its capture path faulted, with the stock firmware as well).
 - A test raising Multiple exposure above 10 shots froze the camera ("busy") and was reverted; it is not in the current build.
 
 ## Build and verify
@@ -98,6 +98,7 @@ The stock code then creates the folder when the first file is written, so the re
 - **Which shots.** The hook is the stock still-release folder check (`0x4086A0CC`, "room for N files in the current folder", followed by the stock next-folder step when full), called from the two single / continuous release paths and the focus shift start. Whether the interval timer, RAW pre-capture and pixel-shift shooting pass through it was not traced. **Video recording is not covered**: no movie path calling this check was found.
 - **Clock not set**: nothing happens. **Folder 999** (no next number): nothing happens (stock limit).
 - **Select folder from list / by number** still work, but with the switch ON the next shot on a day whose name differs from the selected folder's moves on to a new folder. Turn the switch OFF to keep shooting into an older folder.
+- **Emulator.** The menu row was checked in the emulator. An end-to-end shot was not: the emulator's NEF capture stopped with a device fault right after the shutter, with the stock firmware as well, before the release check was reached. The date / name / new-folder logic is covered by the instruction-level harness only.
 - **File numbers** continue across folders (stock behaviour when the camera moves to a new folder; *File number sequence* settings apply as usual).
 
 Build (on top of f3, see below):
