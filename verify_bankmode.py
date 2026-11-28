@@ -76,6 +76,16 @@ PICK_LOADS = {0x40522794: 0xD29A2695, 0x40522798: 0xF2A85615, 0x405227A0: 0x5280
 CF_TEXTS = (b'%d.%02dx', b'<%d.%02dx>', b'%d', b'< %d >')
 CF_STOCK_CALLS = {GRID_NEXT, GRID_RECT, 0x4127D850, 0x403AE0F8, 0x403B0048, 0x403B00B8, 0x403B1B74, 0x403B1B8C,
                   0x403B1BA4, 0x403EC398, 0x403EC39C, 0x403B26C0, PICK_ENTRY}
+# g0: one folder per day: three release folder-check calls -> df_pre; Storage folder page (state 0x1E) fourth row
+DF_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)
+F_ROOM, F_CAN_NEW, F_NEW_FOLDER, F_DATETIME = 0x4086A0CC, 0x4086A048, 0x40869F64, 0x40CC7B64
+F_GET_BYTES, F_SET_BYTES = 0x41012D68, 0x4101320C
+DF_REFRESH_STOCK, DF_RAM, DF_FILE, DF_ITEM, DF_NAME_ID = 0x40602C94, 0xA03D5C029, 0x44187502, 0x35BC, 0x2000600
+DF_PAGE_PTR = pm.STATE_TABLE + pm.STATE_SIZE * 0x1E + 0x50
+DF_CALLBACK = 0xA028E68A0 - 0xA02808000 + 0x4B13000 + 32
+DF_PAGE_STOCK = 0xA028CC610
+F_REDRAW = 0x403B26C0
+DF_MONTHS = b'JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC'
 SL_LAYOUT_EDITS = {0x43DF951C: 4, 0x43DF9534: 8, 0x43DF9560: 4, 0x43DF9578: 8, 0x43DF9754: 8, 0x43DF9798: 8}
 
 
@@ -128,6 +138,9 @@ def windows(version, tag, n, stock):
         **{f'grid picker table load {a:#x}': (a - BASE, 4) for a in PICK_LOADS},
         'state 0xB6 callbacks pointer': (pm.STATE_TABLE + pm.STATE_SIZE * 0xB6 + 0x28, 8),
         'state 0xB6 page record pointer': (pm.STATE_TABLE + pm.STATE_SIZE * 0xB6 + 0x50, 8),
+        **{f'daily folder release check {a:#x}': (a - BASE, 4) for a in DF_SITES},
+        'state 0x1E page record pointer': (DF_PAGE_PTR, 8),
+        'Storage folder refresh callback': (DF_CALLBACK, 8),
     }
     for k in range(64):
         e, a = struct.unpack_from('<2Q', stock, FS_MENU_TABLE - BASE + 32 * k)
@@ -253,7 +266,8 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
                'focus shift cursor table count', 'focus step width slider: arrow update entry',
                'i-menu handler: focus shift case', 'custom frame menu records', 'grid routine: grid value test'} | \
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
-              {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | set(pc)
+              {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
+              {f'daily folder release check {a:#x}' for a in DF_SITES} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -611,9 +625,20 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
         require(w >> 26 == 0b000101, f'interval hook {site:#x} is not a branch')
         d = w & 0x3FFFFFF
         iv_targets[site] = site + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
-    iv_hi = BASE + FS_GUI_END
+    df_targets = set()
+    for site in DF_SITES:
+        require(struct.unpack_from('<I', eg0, site - BASE)[0] == 0x94000000 | (((F_ROOM - site) >> 2) & 0x3FFFFFF),
+                f'stock release folder check {site:#x}')
+        w = struct.unpack_from('<I', eg1, site - BASE)[0]
+        require(w >> 26 == 0b100101, f'daily folder site {site:#x} is not a bl')
+        d = w & 0x3FFFFFF
+        df_targets.add(site + ((d - (1 << 26) if d & (1 << 25) else d) << 2))
+    require(len(df_targets) == 1, 'daily folder: the three sites call one routine')
+    df_lo = df_targets.pop()
+    iv_hi = df_lo
     while iv_hi > iv_lo and not any(eg1[iv_hi - 4 - BASE:iv_hi - BASE]):
         iv_hi -= 4
+    require(iv_hi > iv_lo and df_lo - iv_hi < 16 and not any(eg1[iv_hi - BASE:df_lo - BASE]), 'daily folder code placement')
     require(not any(eg1[draw - BASE + fmt + 80:iv_lo - BASE]) and min(iv_targets.values()) == iv_lo and
             not any(eg1[0x8A2F00:0x8A3000]), 'interval code placement, or the zero state is not zero')
     iv_rows = disasm(eg1[iv_lo - BASE:iv_hi - BASE], iv_lo)
@@ -759,10 +784,109 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
         if a0 != pm.NRAW_OK:
             reach = {int(o.split()[-1], 16) for x, m, o in cf_rows if a <= x < a + 0x60 and m == 'b'}
             require(a0 in reach, f'parameter page: {e0:#x} action never reaches stock {a0:#x}')
+    df = verify_daily_folder(eg0, eg1, df_lo)
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
     return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
-                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
+                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
+
+
+def verify_daily_folder(eg0, eg1, df_lo):
+    """g0 checks, independent of the builder: code shape, calls, constants, stores, data, page / rows / table / callback."""
+    df_hi = BASE + FS_GUI_END
+    while df_hi > df_lo and not any(eg1[df_hi - 4 - BASE:df_hi - BASE]):
+        df_hi -= 4
+    rows = disasm(eg1[df_lo - BASE:df_hi - BASE], df_lo)
+    require(len(rows) == (df_hi - df_lo) // 4, 'daily folder code does not decode')
+    by = {a: (m, o) for a, m, o in rows}
+    calls = {F_ROOM, F_CAN_NEW, F_NEW_FOLDER, F_DATETIME, F_GET_BYTES, F_SET_BYTES, DF_REFRESH_STOCK, pm.F_CHILD,
+             pm.F_SET_TEXT, pm.F_SET_CONTENT, F_REDRAW}
+    seen_calls, consts, cur, adrs = set(), set(), None, set()
+    for a, m, o in rows:
+        require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'daily folder code: {m} at {a:#x}')
+        if m in ('b', 'bl') or m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+            tgt = int(o.split()[-1], 16)
+            require(df_lo <= tgt < df_hi or tgt in calls, f'daily folder code: branch at {a:#x} to {tgt:#x}')
+            if tgt in calls:
+                seen_calls.add(tgt)
+        if m == 'adr':
+            adrs.add(int(o.split()[-1], 16))
+        if m == 'mov' and re.match(r'x\d+, #', o):
+            cur = int(o.split('#')[1], 16)
+        elif m == 'movk' and re.match(r'x\d+, #', o) and cur is not None:
+            parts = o.split('#')
+            cur |= int(parts[1].split(',')[0], 16) << int(parts[2])
+            if '#48' in o:
+                consts.add(cur)
+                cur = None
+        if m.startswith('st') and 'sp' not in o:
+            require(re.fullmatch(r'w9, \[x8\]', o) and m == 'strb', f'daily folder code: store {m} {o} at {a:#x}')
+    require(seen_calls == calls, f'daily folder code: calls {sorted(hex(c) for c in seen_calls)}')
+    require(consts == {DF_RAM, DF_FILE}, f'daily folder code: addresses {[hex(c) for c in consts]}')
+    require(eg1[DF_FILE - BASE:DF_FILE - BASE + 23] == b'DcfRecordControlInfo.c\0', 'daily folder: source-name argument')
+    at = 0x3ED462C + (0xA03D5C028 - 0xA03D5BFFC)
+    require(eg0[at:at + 4] == b'\x01\0\0\0' and eg1[at:at + 4] == b'\x01\0\0\0', 'daily folder: switch padding default')
+    # df_pre: switch test first, the folder name item, the stock check last with the caller's arguments
+    require([by[df_lo + 4 * k] for k in range(4)] == [('stp', 'x19, x30, [sp, #-0x40]!'), ('stp', 'x20, x21, [sp, #0x10]'),
+                                                    ('mov', 'w19, w0'), ('mov', 'x20, x1')], 'daily folder: df_pre entry')
+    tails = [a for a, m, o in rows if m == 'b' and int(o.split()[-1], 16) == F_ROOM]
+    require(len(tails) == 1, 'daily folder: one tail call of the stock check')
+    t = tails[0]
+    require([by[t - 16 + 4 * k] for k in range(4)] == [('mov', 'w0, w19'), ('mov', 'x1, x20'), ('ldp', 'x20, x21, [sp, #0x10]'),
+                                                      ('ldp', 'x19, x30, [sp], #0x40')], 'daily folder: df_pre exit')
+    ids = [int(by[a + 4][1].split('#')[1].split(',')[0], 16) << 16 | int(o.split('#')[1], 16)
+           for a, m, o in rows if m == 'mov' and o.startswith('w0, #') and a + 4 in by and by[a + 4][0] == 'movk']
+    require(ids and set(ids) == {DF_NAME_ID}, 'daily folder: item ids')
+    for c in (F_GET_BYTES, F_SET_BYTES):
+        k = [a for a, m, o in rows if m == 'bl' and int(o.split()[-1], 16) == c]
+        require(len(k) == 1 and by[k[0] - 4][1] in ('w4, #0x0', 'w3, #0x1'), f'daily folder: call {c:#x}')
+    nf = [a for a, m, o in rows if m == 'bl' and int(o.split()[-1], 16) == F_NEW_FOLDER]
+    require(len(nf) == 1 and by[nf[0] - 4] == ('mov', 'w0, #0x0') and by[nf[0] - 8][1].split()[-1] == hex(F_SET_BYTES),
+            'daily folder: name set, then the stock new-folder step with argument 0')
+    # data: month names and ON / OFF texts
+    require(len(adrs) == 2, 'daily folder: data references')
+    mo, tx = sorted(adrs)
+    require(eg1[mo - BASE:mo - BASE + 48] == DF_MONTHS.ljust(48, b'\0') and tx == mo + 48 and
+            eg1[tx - BASE:tx - BASE + 32] == b'OFF'.ljust(16, b'\0') + b'ON'.ljust(16, b'\0'), 'daily folder: data')
+    require(0x8A3000 <= mo - BASE < 0x8A4000, 'daily folder data outside the records area')
+    # page: copy of the stock record, four rows, the new row's table
+    page = struct.unpack_from('<Q', eg1, DF_PAGE_PTR)[0]
+    require(struct.unpack_from('<Q', eg0, DF_PAGE_PTR)[0] == DF_PAGE_STOCK and 0x8A3000 <= page - BASE < 0x8A4000, 'state 0x1E page')
+    p0 = DF_PAGE_STOCK - 0xA02808000 + 0x4B13000
+    old_page, new_page = eg0[p0:p0 + 0x50], eg1[page - BASE:page - BASE + 0x50]
+    require(old_page[:0x10] == new_page[:0x10] and old_page[0x22:] == new_page[0x22:] and
+            struct.unpack_from('<H', old_page, 0x20)[0] == 3 and struct.unpack_from('<H', new_page, 0x20)[0] == 4, 'page record')
+    r0, e0 = struct.unpack_from('<2Q', old_page, 0x10)
+    r1, e1 = struct.unpack_from('<2Q', new_page, 0x10)
+    require(eg1[r1 - BASE:r1 - BASE + 132] == eg0[r0 - BASE:r0 - BASE + 132], 'stock rows copied')
+    row = struct.unpack_from('<11I', eg1, r1 - BASE + 132)
+    first = struct.unpack_from('<11I', eg0, r0 - BASE)
+    require(row[1:7] == (0xFFFF, 0xFFFF, 0, 0x101009, 0xFFFF, DF_ITEM) and row[7:] == first[7:], 'new row')
+    table_en = struct.unpack_from('<Q', eg1, 0x311C5A0 + 8)[0] - BASE
+    blob_en = struct.unpack_from('<Q', eg1, 0x387AF58 + 8)[0] - BASE
+    s0, s1 = struct.unpack_from('<2i', eg1, table_en + 4 * row[0])
+    require(eg1[blob_en + s0:blob_en + s1].decode('utf-16le') == 'Name folders by date', 'new row label')
+    require(eg1[e1 - BASE:e1 - BASE + 24] == eg0[e0 - BASE:e0 - BASE + 24], 'stock transition pointers')
+    tbl = struct.unpack_from('<Q', eg1, e1 - BASE + 24)[0]
+    src = struct.unpack_from('<Q', eg0, e0 - BASE + 16)[0]
+    toggle, changed = None, []
+    for j in range(16):
+        n_ = struct.unpack_from('<4Q', eg1, tbl - BASE + 32 * j)
+        o_ = struct.unpack_from('<4Q', eg0, src - BASE + 32 * j)
+        if n_ != o_:
+            require((n_[0], n_[2]) == (o_[0], o_[2]) and o_[3] == 0x22 and n_[3] == 0x68C, f'new row table: {o_[0]:#x}')
+            toggle = toggle or n_[1]
+            require(n_[1] == toggle, 'new row table: one action')
+            changed.append(o_[0])
+    require(o_[0] == 0x3BB and changed == [0x286, 0x28B, 0x29F, 0x2AE], 'new row table: OK events')
+    require(df_lo <= toggle < df_hi and by[toggle] == ('stp', 'x19, x30, [sp, #-0x10]!') and by[toggle + 4] == ('ldr', 'x19, [x0]'),
+            'toggle action')
+    refresh = struct.unpack_from('<Q', eg1, DF_CALLBACK)[0]
+    require(struct.unpack_from('<Q', eg0, DF_CALLBACK)[0] == DF_REFRESH_STOCK and df_lo <= refresh < df_hi and
+            by[refresh] == ('stp', 'x19, x30, [sp, #-0x20]!') and by[refresh + 12] == ('bl', hex(DF_REFRESH_STOCK)) and
+            ('bl', hex(refresh)) in [by[toggle + 4 * k] for k in range(16)] and
+            ('b', hex(F_REDRAW)) in [by[toggle + 4 * k] for k in range(16)], 'refresh wrapper: stock refresh first; the toggle calls it, then the stock redraw')
+    return dict(code=hex(df_lo), end=hex(df_hi), page=hex(page), toggle=hex(toggle), refresh=hex(refresh))
 
 
 def main():

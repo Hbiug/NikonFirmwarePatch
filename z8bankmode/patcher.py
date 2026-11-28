@@ -215,9 +215,13 @@ FS_VALUE_ROW = 0x101009                                # row kind: text value, n
 FS_PAGE = 0xA028CF400 - 0xA02808000 + 0x4B13000             # page record of the focus shift page (state 0xB1)
 FS_LAYOUT, FS_LAYOUT_BYTES = 0x43DF8D58 - BASE, 0x198
 FS_GUIDE_STRING, FS_GUIDE_AT = 0xA4C, 0xCC              # "Interrupt after start ->" guide of the focus shift layout
+# g0: this patch's strings start after every toolkit feature's ids (opengate-nraw 3137, pixelshift 3142, prores 3147..3152):
+# f2 / f3 had them at 3137.., so pixel shift's five strings (3142..3146) replaced the save option and four focus
+# shift strings in those builds.
+STRING_FIRST, STRING_COUNT = 3153, 6                    # label + five options (ids from the shared pool)
 FS_ENGLISH = ('Focus end point', 'Clear end point', 'Narrow' + ' ' * 4 + 'Est. shots' + ' ' * 6 + 'Wide ', '',
               'Set end point', 'Current focus')
-FS_STRING_FIRST, FS_STRING_COUNT = 3143, len(FS_ENGLISH)
+FS_STRING_FIRST, FS_STRING_COUNT = STRING_FIRST + STRING_COUNT, len(FS_ENGLISH)
 # Focus end point sub-page (c3): the end point row opens state 0xB5, the stock child page of that (formerly hidden) row,
 # rebuilt from the N-RAW option page: "Set end point" / "Clear end point"; OK runs fs_end_ok and goes back.
 STATE_FS_END = 0xB5
@@ -240,7 +244,7 @@ CODE_AT, CODE_LIMIT = pm.CODE_AT, pm.CODE_AT + 0x1000   # the code page is read-
 # ordinary writable RAM (a store into the code page is a permission fault), is reset when the sub-page opens,
 # and only affects the text at the right of the row.
 SCRATCH_RAM = SWITCH_RAM + 1
-STRING_FIRST, STRING_COUNT = 3137, 6                    # label + five options (ids from the shared pool)
+
 STATE_TEXT = (b'AUTO', b'KEEP', b'A+LINK', b'K+LINK', b'SAVED', b'FAILED')   # value texts, 16-byte slots; at most 6 characters: the text is centred in a fixed box left of the row arrow
 TEXT_SLOT_BYTES = 16
 N_OPTIONS = 5                                           # modes 0..3 (bit 0 keep, bit 1 link) + the save command
@@ -1421,7 +1425,8 @@ def strings(context):
     ids = context.add('bank-store', [list(ENGLISH) for _ in range(36)])
     fs = context.add('focus-end', [list(FS_ENGLISH) for _ in range(36)])
     cf = context.add('grid-frame', [list(CF_ENGLISH) for _ in range(36)])
-    return dict(cf_title_id=cf[0], cf_row_ids=tuple(cf[1:4]), label_id=ids[0], option_ids=ids[1:1 + N_OPTIONS], fs_set_id=fs[0], fs_clear_id=fs[1],
+    df = context.add('daily-folder', [list(DF_ENGLISH) for _ in range(36)])
+    return dict(df_label_id=df[0], cf_title_id=cf[0], cf_row_ids=tuple(cf[1:4]), label_id=ids[0], option_ids=ids[1:1 + N_OPTIONS], fs_set_id=fs[0], fs_clear_id=fs[1],
                 sl_top_id=fs[2], sl_empty_id=fs[3], fs_end_ids=(fs[4], fs[1]), fs_current_id=fs[5])
 
 
@@ -1824,7 +1829,8 @@ def build_main(eg, strings_context):
     cf_where = custom_frame(img, ids, blk.labels, cs, int(fs_where['gui_end'], 16))
     cf_code = int(cf_where['code']['at'], 16) + cf_where['code']['bytes'] - BASE
     iv_where = fast_interval(img, cs, cf_code)
-    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
+    df_where = daily_folder(img, ids, cs, int(iv_where['end'], 16) - BASE, int(cf_where['end'], 16) - BASE)
+    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, daily_folder=df_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
                                                           text=hex(blk.labels['sl_text'])),
                      focus_end=dict(fs_where, end_bytes=[hex(FS_END0 + REL_SLOT_STEP * k) for k in range(4)],
                                                      frame_site=hex(FS_FRAME_SITE), start_site=hex(FS_START_SITE),
@@ -2470,3 +2476,234 @@ def fast_interval(img, cs, code_at):
     return dict(code=dict(at=hex(va(code_at)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
                 edits=[dict(site=hex(s), text=t) for s, _, _, t, _ in IV_WORDS], end=hex(va(code_at) + len(code_bytes)))
+
+
+# ---- g0: one folder per day ---------------------------------------------------------------------------------------
+# Photo shooting menu > Storage folder (state 0x1E: Rename / Select folder by number / Select folder from list) gains a
+# fourth row "Name folders by date" (OK toggles ON / OFF).  With it on, the first shot of a new day makes the next free
+# folder number with the five-character name MMMDD (e.g. 101NOV28; DCF folder names are three digits 100..999 + five
+# characters, so a fully numeric name such as 26_11_28 is not possible).  The stock still-release folder check
+# 0x4086A0CC(count, &flags) ("is there room for count files in the current folder", followed by the stock automatic
+# next-folder step when there is not) is called from three places: the two single/continuous release paths through
+# 0x40F96FA4, 0x40F970F4 and the focus shift start 0x40FB3AC0.  Each call goes through df_pre first: when the switch is
+# on, the camera clock is set and today's MMMDD differs from the folder name setting (item 0x2000600, the name new
+# folders get, also set by Rename and by Select folder from list), it stores MMMDD in that item (stock set-bytes API, as
+# Rename does) and runs the stock "new folder" step 0x4086A048 / 0x40869F64(0) that the interval timer's "Starting storage
+# folder > New folder" uses (next free number; the folder itself is created by the stock code when the first file is
+# written).  The date check compares with the name, so nothing else is stored; 999 folders: no change (stock limit).
+DF_ENGLISH = ('Name folders by date',)
+DF_RAM = 0xA03D5C029                          # padding byte 1 of one-byte item WbMovieSameStill (live movie block): bit 0
+DF_ITEM_DEFAULT_OFF = pm.MOVIE_DEFAULTS + (0xA03D5C028 - pm.MOVIE_BLOCK)   # (the toolkit's ProRes choice, not combined)
+DF_ITEM = 0x35BC                              # row item: unused id (pm.ITEM_OPTION0 range, the last free one)
+DF_STATE = 0x1E
+DF_STATE_STOCK = (0xA028E68A0, 0xA028CC610)  # stock callbacks and page record pointers of state 0x1E
+DF_PAGE = 0xA028CC610 - 0xA02808000 + 0x4B13000
+DF_CALLBACKS = 0xA028E68A0 - 0xA02808000 + 0x4B13000
+DF_REFRESH_STOCK = 0x40602C94                 # callback 4: shows the folder name and number in the first two rows
+DF_COUNT, DF_ROW_ITEMS = 3, (0x2AC7, 0x298E, 0x2990)
+DF_TABLE_LEN = 16                             # entries of the "Select folder from list" table (last: event 0x3BB)
+DF_OK_EVENTS, DF_LIST_STATE, DF_STAY = [0x286, 0x28B, 0x29F, 0x2AE], 0x22, 0x68C
+DF_TEXT_SLOT = 2                              # the stock refresh uses text slots 0 and 1 on this page
+DF_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)   # bl 0x4086A0CC
+F_ROOM, F_CAN_NEW, F_NEW_FOLDER = 0x4086A0CC, 0x4086A048, 0x40869F64
+F_DATETIME = 0x40CC7B64                        # (NULL, out) -> 1 clock set; out: u16 year, u8 month 1..12, u8 day 1..31, ...
+F_GET_BYTES, F_SET_BYTES = 0x41012D68, 0x4101320C   # (id, buf, size, file, line) -> 0 ok ; (id, buf, size, 1) -> 0 ok
+ID_FOLDER_NAME = 0x2000600                    # 6 bytes: five characters + NUL
+DF_FILE = 0x44187502                          # "DcfRecordControlInfo.c": the storage code's own source-name argument
+DF_MONTHS = b'JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC'
+DF_TEXT = (b'OFF', b'ON')
+
+
+def df_code(cs, at, data_at):
+    b = Block(at)
+    b.labels['months'] = data_at
+    b.labels['texts'] = data_at + 48
+    # df_pre(count, flags*): the release-time folder check, today's folder first
+    b.label('df_pre')
+    b.stp_pre(19, 30, -0x40)
+    b.stp(20, 21, 0x10)
+    b.mov_wr(19, 0)
+    b.mov_x(20, 1)
+    b.mov_x64(8, DF_RAM)
+    b.ldrb_w(8, 8)
+    b.tbz_w(8, 0, 'dp_done')
+    b.stp(31, 31, 0x20)                       # date record (10 bytes) at sp+0x20
+    b.mov_w(0, 0)
+    b.add_xi(1, 31, 0x20)
+    b.bl(F_DATETIME)
+    b.tbz_w(0, 0, 'dp_done')                  # clock not set
+    b.ldrb_w(9, 31, 0x22)                     # month 1..12
+    b.subs_wi(9, 9, 1)
+    b.cmp_wi(9, 11)
+    b.b_cond('hi', 'dp_done')
+    b.ldrb_w(10, 31, 0x23)                    # day 1..31
+    b.cbz_w(10, 'dp_done')
+    b.cmp_wi(10, 31)
+    b.b_cond('hi', 'dp_done')
+    _r(b, 0x0B09052C, 'add w12, w9, w9, lsl #1')
+    b.adr(11, 'months')
+    b.add_x(11, 11, 12)
+    for k in range(3):
+        b.ldrb_w(13, 11, k)
+        b.strb_w(13, 31, 0x30 + k)
+    b.mov_w(15, 10)
+    _r(b, 0x1ACF094E, 'udiv w14, w10, w15')
+    _r(b, 0x1B0FA9D0, 'msub w16, w14, w15, w10')
+    _add_wi(b, 14, 14, 0x30)
+    _add_wi(b, 16, 16, 0x30)
+    b.strb_w(14, 31, 0x33)
+    b.strb_w(16, 31, 0x34)
+    b.strb_w(31, 31, 0x35)                    # today's name MMMDD + NUL at sp+0x30
+    b.str_x(31, 31, 0x38)
+    _load_id(b, 0, ID_FOLDER_NAME)
+    b.add_xi(1, 31, 0x38)
+    b.mov_w(2, 6)
+    b.mov_x64(3, DF_FILE)
+    b.mov_w(4, 0)
+    b.bl(F_GET_BYTES)                         # the folder name setting at sp+0x38
+    b.cbnz_w(0, 'dp_done')
+    b.ldr_w(9, 31, 0x30)
+    b.ldr_w(10, 31, 0x38)
+    b.cmp_w(9, 10)
+    b.b_cond('ne', 'dp_new')
+    b.ldrb_w(9, 31, 0x34)
+    b.ldrb_w(10, 31, 0x3C)
+    b.cmp_w(9, 10)
+    b.b_cond('eq', 'dp_done')
+    b.label('dp_new')
+    b.bl(F_CAN_NEW)                           # a next folder number exists (stock "New folder" test)
+    b.tbz_w(0, 0, 'dp_done')
+    _load_id(b, 0, ID_FOLDER_NAME)
+    b.add_xi(1, 31, 0x30)
+    b.mov_w(2, 6)
+    b.mov_w(3, 1)
+    b.bl(F_SET_BYTES)                         # new folders are named MMMDD
+    b.mov_w(0, 0)
+    b.bl(F_NEW_FOLDER)                        # next folder number (file numbering continues, as the stock folder-full step)
+    b.label('dp_done')
+    b.mov_wr(0, 19)
+    b.mov_x(1, 20)
+    b.ldp(20, 21, 0x10)
+    b.ldp_post(19, 30, 0x40)
+    b.b(F_ROOM)
+    # df_toggle(context): OK on the row: flip the switch, our text, then the stock page redraw (as cf_ok does)
+    b.label('df_toggle')
+    b.stp_pre(19, 30, -0x10)
+    b.ldr_x(19, 0)                            # the action's context holds the state record
+    b.mov_x64(8, DF_RAM)
+    b.ldrb_w(9, 8)
+    b.raw(0x52000129)                         # eor w9, w9, #1
+    b.strb_w(9, 8)
+    b.mov_x(0, 19)
+    b.bl('df_refresh')
+    b.mov_x(0, 19)
+    b.ldp_post(19, 30, 0x10)
+    b.b(F_REDRAW)
+    # df_refresh(context): stock refresh, then ON / OFF at the right of our row
+    b.label('df_refresh')
+    b.stp_pre(19, 30, -0x20)
+    b.str_x(20, 31, 0x10)
+    b.mov_x(19, 0)
+    b.bl(DF_REFRESH_STOCK)
+    b.mov_x(20, 0)
+    b.cbz_x(19, 'dr_done')
+    b.mov_x(0, 19)
+    b.mov_w(1, DF_ITEM)
+    b.mov_w(2, pm.VALUE_CHILD)
+    b.bl(pm.F_CHILD)
+    b.cbz_x(0, 'dr_done')
+    b.mov_x(19, 0)
+    b.mov_x64(8, DF_RAM)
+    b.ldrb_w(8, 8)
+    _and1(b, 8, 8)
+    b.adr(9, 'texts')
+    b.add_x(0, 9, 8, lsl=4)
+    b.mov_w(1, DF_TEXT_SLOT)
+    b.mov_w(2, pm.TEXT_STYLE)
+    b.bl(pm.F_SET_TEXT)
+    b.mov_x(0, 19)
+    b.mov_w(1, DF_TEXT_SLOT)
+    b.bl(pm.F_SET_CONTENT)
+    b.label('dr_done')
+    b.mov_x(0, 20)
+    b.ldr_x(20, 31, 0x10)
+    b.ldp_post(19, 30, 0x20)
+    b.ret()
+    listing = b.listing(cs)
+    for index, text in getattr(b, 'expect', {}).items():
+        if _norm(listing[index][2]) != _norm(text):
+            raise ValueError(f'daily folder raw word {index}: {listing[index][2]!r} != {text!r}')
+    return b, b.bytes(), listing
+
+
+def daily_folder(img, ids, cs, code_at, rec_at):
+    """g0: "Name folders by date" (see DF_* above).  Code in the executable GUI area after the interval code (below
+    FS_GUI_LIMIT); rows, tables, page record and texts in the text gap after the custom frame records (below CF_LIMIT)."""
+    require(img.old[DF_ITEM_DEFAULT_OFF:DF_ITEM_DEFAULT_OFF + 4] == b'\x01\0\0\0', 'stock defaults: switch item padding is not zero')
+    code_at = (code_at + 15) & ~15
+    rec_at = (rec_at + 15) & ~15
+    data_at = rec_at
+    data = DF_MONTHS.ljust(48, b'\0') + b''.join(t.ljust(TEXT_SLOT_BYTES, b'\0') for t in DF_TEXT)
+    code, code_bytes, listing = df_code(cs, va(code_at), va(data_at))
+    if code_at + len(code_bytes) > FS_GUI_LIMIT:
+        raise ValueError('GUI area too small for the daily folder code')
+    at = data_at + len(data)
+    # page: stock three rows + ours
+    page = bytearray(img.old[DF_PAGE:DF_PAGE + 0x50])
+    p_rows, p_evptr = struct.unpack_from('<2Q', page, 0x10)
+    if struct.unpack_from('<H', page, 0x20)[0] != DF_COUNT:
+        raise ValueError('stock Storage folder page record differs')
+    rows = [struct.unpack_from('<11I', img.old, p_rows - BASE + 44 * k) for k in range(DF_COUNT)]
+    if tuple(r[6] for r in rows) != DF_ROW_ITEMS or rows[0][:6] != (0x15B, 0xFFFF, 0xFFFF, 0, 0x10104D, 0) or \
+            rows[2][4] != 0x101040:
+        raise ValueError('stock Storage folder rows differ')
+    ptrs = struct.unpack_from(f'<{DF_COUNT}Q', img.old, p_evptr - BASE)
+    hits = []
+
+    def ok(e, a, g, t):
+        if t == DF_LIST_STATE:
+            hits.append(e)
+            return e, code.labels['df_toggle'], g, DF_STAY
+        return e, a, g, t
+    table = pm.events(img, ptrs[2] - BASE, DF_TABLE_LEN, ok)
+    if hits != DF_OK_EVENTS:
+        raise ValueError(f'unexpected transitions of the "Select folder from list" row: {hits}')
+    new_row = (ids['df_label_id'], 0xFFFF, 0xFFFF, 0, FS_VALUE_ROW, 0xFFFF, DF_ITEM) + rows[0][7:]
+    rows_at = at; at += 44 * (DF_COUNT + 1)
+    at = (at + 7) & ~7
+    table_at = at; at += len(table)
+    evptr_at = at; at += 8 * (DF_COUNT + 1)
+    page_at = at; at += 0x50
+    if at > CF_LIMIT:
+        raise ValueError('text gap area too small for the daily folder records')
+    img.put(code_at, code_bytes, 'code (GUI area): daily folder (release-time check, row toggle / refresh)',
+            expect_zero=True)
+    img.put(data_at, data, 'daily folder: month names, ON / OFF texts', expect_zero=True)
+    img.put(rows_at, b''.join(struct.pack('<11I', *r) for r in rows + [new_row]),
+            'Storage folder rows: stock three + "Name folders by date"', expect_zero=True)
+    img.put(table_at, table, 'Storage folder, "Name folders by date" row: transitions (OK toggles, stays)', expect_zero=True)
+    img.put(evptr_at, struct.pack(f'<{DF_COUNT + 1}Q', *ptrs, va(table_at)), 'Storage folder transition pointers',
+            expect_zero=True)
+    struct.pack_into('<2Q', page, 0x10, va(rows_at), va(evptr_at))
+    struct.pack_into('<H', page, 0x20, DF_COUNT + 1)
+    img.put(page_at, page, 'Storage folder page record (copy, four rows)', expect_zero=True)
+    record = pm.STATE_TABLE + pm.STATE_SIZE * DF_STATE
+    st = struct.unpack_from('<HHI11Q', img.old, record)
+    if st[:2] != (2, DF_STATE) or (st[7], st[12]) != DF_STATE_STOCK:
+        raise ValueError('stock state 0x1E record differs')
+    img.put(record + 0x50, struct.pack('<Q', va(page_at)), 'state 0x1E (Storage folder): page record -> four rows',
+            expect=struct.pack('<Q', DF_STATE_STOCK[1]))
+    if img.u64(DF_CALLBACKS + 32) != DF_REFRESH_STOCK:
+        raise ValueError('stock Storage folder refresh callback differs')
+    img.put(DF_CALLBACKS + 32, struct.pack('<Q', code.labels['df_refresh']),
+            'Storage folder value refresh callback -> wrapper (ON / OFF of the new row)', expect=struct.pack('<Q', DF_REFRESH_STOCK))
+    for site in DF_SITES:
+        stock = 0x94000000 | (((F_ROOM - site) // 4) & 0x3FFFFFF)
+        delta = code.labels['df_pre'] - site
+        img.put(site - BASE, struct.pack('<I', 0x94000000 | ((delta // 4) & 0x3FFFFFF)),
+                f'release folder check at {site:#x} -> df_pre (today\'s folder first)', expect=struct.pack('<I', stock))
+    return dict(code=dict(at=hex(va(code_at)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
+                          listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
+                data=hex(va(data_at)), rows=hex(va(rows_at)), table=hex(va(table_at)), pointers=hex(va(evptr_at)),
+                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(s) for s in DF_SITES],
+                end=hex(va(at)))

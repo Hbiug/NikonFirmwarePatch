@@ -122,6 +122,7 @@ def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=Fal
     shared.STRING_IDS['bank-store'] = (bp.STRING_FIRST, bp.STRING_COUNT)
     shared.STRING_IDS['focus-end'] = (bp.FS_STRING_FIRST, bp.FS_STRING_COUNT)
     shared.STRING_IDS['grid-frame'] = (bp.CF_STRING_FIRST, bp.CF_STRING_COUNT)
+    shared.STRING_IDS['daily-folder'] = (bp.CF_STRING_FIRST + bp.CF_STRING_COUNT, len(bp.DF_ENGLISH))
     strings = shared.Strings()
     img, detail = bp.build_main(eg, strings)
     if precapture:
