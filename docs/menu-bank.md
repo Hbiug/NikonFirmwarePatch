@@ -33,6 +33,7 @@ Framing grid
 - The focus shift additions (end point, frame estimate, current focus distance, i-menu start) and the Custom frame grid have been **tested on the camera and work**. They were also checked offline (independent verifier, instruction-level harness, menus in a QEMU emulator).
 - **e0 interval timer below 1 s: not tested on a camera.** Checked offline only: verifier, an instruction-level harness of the changed firmware routines, and the Interval page in the emulator (0.0 / 0.1 / 0.2 s steps, OK stores 0.1 s and 0 s, the page reopens on the stored 0.1 s, 01:00'00" still shows the stock form). The emulator cannot run a real interval series (its clock is not set).
 - **g0 one folder per day: not tested on a camera.** Checked offline: verifier, instruction-level harness (22 checks, the stock image is detected), and the Storage folder page in the emulator (the row, OK toggles OFF → ON → OFF → ON). A shot could not be taken in the emulator (its capture path faulted, with the stock firmware as well).
+- **h0 Auto ISO dials: not tested on a camera.** Checked offline: verifier, instruction-level harness (32 checks), and both dials in the emulator (see [Auto ISO dials](#auto-iso-dials-h0)).
 - A test raising Multiple exposure above 10 shots froze the camera ("busy") and was reverted; it is not in the current build.
 
 ## Build and verify
@@ -83,6 +84,32 @@ Notes
 - "Interval priority" still checks the interval against the exposure and refuses settings it cannot keep.
 
 Firmware sites (all in 3.11 addresses): page step 0x405EB7F8, OK handler 0x405EBB14 / 0x405EBB28 / 0x405EBB34, Interval row text 0x405F5008..0x405F5024 (sub-second form only with hours and minutes at 0), start check 0x40FB2220, shot timing 0x40FBDEFC and 0x40FBDF5C, time to next shot 0x40FCAD3C (guard code after the Custom frame code in the GUI area). The harness `tests/interval_harness` runs the changed routines from the built image under QEMU with stubs for what they call (25 checks); run against the official image it detects the stock behaviour, including the endless loop.
+
+## Auto ISO dials (h0)
+
+For A mode with Auto ISO (aperture chosen, shutter speed as a lower limit, ISO limited from above). Both changes apply only to photo mode **with Auto ISO on**; with Auto ISO off everything works as stock.
+
+1. **ISO button + main command dial sets the Auto ISO maximum sensitivity** (Photo shooting menu › ISO sensitivity settings › Auto ISO sensitivity control › Maximum sensitivity) instead of the ISO value. The steps are the ones the menu offers for the current ISO step setting (1/3 EV: ISO 100 … 25600, Hi 0.3, Hi 0.7, Hi 1.0, Hi 2.0; 1/2 EV and 1 EV likewise), clamped at ISO 100 and Hi 2.0. ISO button + sub dial still switches Auto ISO on / off. With Auto ISO off, ISO button + main dial sets the ISO as stock.
+2. **In A mode, the free command dial sets the Auto ISO minimum shutter speed** (… › Minimum shutter speed) when Easy exposure compensation is Off. The free dial is the main dial, or the sub dial when Customize command dials › Swap main/sub › Exposure setting is on for A (the aperture is then on the main dial). The first click switches Minimum shutter speed from Auto to a manual value; each click moves one entry of the menu's list (1/32000 s … 30 s), one step faster per positive click, clamped at both ends. With Easy exposure compensation On or Reset, the free dial keeps its stock exposure compensation job. P, S and M are unchanged.
+
+**What is shown:** nothing new. While ISO is held, the stock overlay still shows the ISO value, not the maximum; the minimum shutter speed is not shown anywhere outside the menu. Both values can be checked in the Auto ISO sensitivity control menu. The new limits act on the exposure (the displayed shutter speed / ISO change when the limits are reached).
+
+Firmware sites (3.11 addresses):
+- The input task's ISO dial routine `0x40D4654C(main delta, sub delta, flag)` (main delta steps the ISO value table and stores IsoSenseType / IsoSense; sub delta toggles Auto ISO `0x700060A`). Its first instruction (`sub sp, sp, #0x70`) becomes a branch to the new code, which (photo: `0x218C` = 0, Auto ISO on) steps `0x300060B` through the stock table for the ISO step `0x60017F4` (`0x43A19770` 29 values / `0x43A196D0` 20 / `0x43A19858` 11; ISO code 24 per EV, 120 = ISO 100, 360 = Hi 2.0), stores it with the stock set-item API `0x410D61D0`, replays the first instruction and continues the stock routine with main delta 0.
+- The input task's dial dispatcher `0x40D2EA54`, P/S/A/M branch: `0x40D2F094 cbz w28, 0x40D2F938` leaves when Easy exposure compensation (`0x2001713`, in w28) is Off. It becomes a branch to the new code: Easy EC on → the stock path at `0x40D2F098`; Off → (input-busy item `0x4004402` = 0, photo, exposure mode `0x2123` = A, Auto ISO on) the free dial delta (`w25` main, or `w23` sub when `0x2001A46` is set, the same choice as the stock easy EC call at `0x40D2F12C..0x40D2F17C`) steps `0x2000610` through the menu's table `0x42B28508` (60 entries, fastest first; shutter code 24 per EV, 0 = 1 s), sets `0x200060E` = 1 (manual) when it was Auto, and leaves at the stock exit `0x40D2F938`. Callee-saved registers and the stack are restored before either exit.
+- The code is at `0x409FC000` (free text after the pre-capture cave; copied by the loader and executable, as the pre-capture code before it).
+
+Checks: the verifier (both sites, code shape, calls, item ids, tables, exits); `tests/auto_iso_harness` (32 checks under QEMU with stubs, including clamps, step sizes, swapped dials, P/S/movie/Auto ISO off, preserved registers; the stock image is detected); the QEMU emulator (host-peer input): ISO + main dial stored maximum 312 → 320 → 328 → 320, ISO + sub dial still switched Auto ISO off, after which ISO + main changed the ISO as stock; the free main dial in A stored manual + 288 → 296 → 300 → 296, the sub dial (aperture) and the dial with Auto ISO off stored nothing. The emulator's dial events stop at a lens / state check (`0x40D42E70(8)` returns 0 without a lens), so for the free-dial run that check was bypassed in a debug copy only. **Not tested on a camera.** The direction (positive click = faster) is a guess; it is one instruction to flip.
+
+Build:
+
+```sh
+python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag h0 --precapture --lossless-he --stop-budget 3 --pixelshift --output build/bank-photo
+python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag h0 --precapture --lossless-he --stop-budget 3 --pixelshift
+python tests/auto_iso_harness/run.py build/bank-photo/Z_8_0420.bin --qemu /path/to/qemu-system-aarch64
+```
+
+Expected: `Z_8_0420.bin`, SHA-256 `9670098d7f2dc654c1270439dcaa4b0076a6ad24c2c63ff708d3dee1ee30b99e`.
 
 ## Pre-capture stop budget (g1)
 
