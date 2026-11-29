@@ -141,6 +141,8 @@ def windows(version, tag, n, stock):
         **{f'daily folder release check {a:#x}': (a - BASE, 4) for a in DF_SITES},
         'state 0x1E page record pointer': (DF_PAGE_PTR, 8),
         'Storage folder refresh callback': (DF_CALLBACK, 8),
+        'Auto ISO dial code': (AI_AREA[0], AI_AREA[1] - AI_AREA[0]),
+        'ISO button dial routine entry': (AI_SITE - BASE, 4),
     }
     for k in range(64):
         e, a = struct.unpack_from('<2Q', stock, FS_MENU_TABLE - BASE + 32 * k)
@@ -278,7 +280,8 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
                'i-menu handler: focus shift case', 'custom frame menu records', 'grid routine: grid value test'} | \
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
-              {f'daily folder release check {a:#x}' for a in DF_SITES} | set(pc)
+              {f'daily folder release check {a:#x}' for a in DF_SITES} | \
+              {'Auto ISO dial code', 'ISO button dial routine entry'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -796,10 +799,72 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
             reach = {int(o.split()[-1], 16) for x, m, o in cf_rows if a <= x < a + 0x60 and m == 'b'}
             require(a0 in reach, f'parameter page: {e0:#x} action never reaches stock {a0:#x}')
     df = verify_daily_folder(eg0, eg1, df_lo)
+    ai = verify_auto_iso(eg0, eg1)
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
     return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), stop_budget_us=budget_us if precapture else None, changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
-                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
+                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, auto_iso=ai, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
+
+
+# h0: ISO button + main dial -> Auto ISO maximum sensitivity while Auto ISO is on (photo)
+AI_AREA = (0x89C000, 0x8A0000)
+AI_SITE, AI_SITE_STOCK = 0x40D4654C, 0xD101C3FF          # sub sp, sp, #0x70
+AI_IDS = {0x218C, 0x700060A, 0x60017F4, 0x300060B}
+AI_TABLES = {0x43A19770: 29, 0x43A196D0: 20, 0x43A19858: 11}
+SET_ITEM_API = 0x410D61D0
+GET_DS = 0x41012C84
+
+
+def verify_auto_iso(eg0, eg1):
+    """h0 checks, independent of the builder: entry branch, code shape, calls, item ids, tables, stock tail."""
+    require(struct.unpack_from('<I', eg0, AI_SITE - BASE)[0] == AI_SITE_STOCK, 'stock ISO dial routine entry differs')
+    word = struct.unpack_from('<I', eg1, AI_SITE - BASE)[0]
+    require(word >> 26 == 0b000101, 'ISO dial routine entry is not a branch')
+    d = word & 0x3FFFFFF
+    entry = AI_SITE + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
+    require(BASE + AI_AREA[0] <= entry < BASE + AI_AREA[1], 'ISO dial branch target outside the auto ISO area')
+    require(not any(eg0[AI_AREA[0]:AI_AREA[1]]), 'auto ISO area not free in the stock image')
+    hi = BASE + AI_AREA[1]
+    while hi > entry and not any(eg1[hi - 4 - BASE:hi - BASE]):
+        hi -= 4
+    rows = disasm(eg1[entry - BASE:hi - BASE], entry)
+    require(len(rows) == (hi - entry) // 4, 'auto ISO code does not decode')
+    calls, ids, consts, cur, w0 = set(), set(), set(), None, None
+    for a, m, o in rows:
+        require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc', 'ret'), f'auto ISO code: {m} at {a:#x}')
+        require(not (m.startswith('st') and ('[x' in o and 'sp' not in o)), f'auto ISO code: memory store at {a:#x}')
+        if m in ('b', 'bl') or m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+            tgt = int(o.split()[-1], 16)
+            if m == 'bl':
+                require(tgt in (GET_DS, SET_ITEM_API), f'auto ISO code: call at {a:#x} to {tgt:#x}')
+                calls.add(tgt)
+                if w0 is not None:
+                    ids.add(w0)
+            elif m == 'b' and not (entry <= tgt < hi):
+                require(tgt == AI_SITE + 4 and a == hi - 4, f'auto ISO code: branch at {a:#x} to {tgt:#x}')
+            else:
+                require(entry <= tgt < hi, f'auto ISO code: branch at {a:#x} to {tgt:#x}')
+        if m == 'mov' and o.startswith('w0, #'):
+            w0 = int(o.split('#')[1], 16)
+        elif m == 'movk' and o.startswith('w0, #') and w0 is not None:
+            w0 |= int(o.split('#')[1].split(',')[0], 16) << 16
+        if m == 'mov' and re.match(r'x\d+, #', o):
+            cur = int(o.split('#')[1], 16)
+        elif m == 'movk' and re.match(r'x\d+, #', o) and cur is not None:
+            parts = o.split('#')
+            cur |= int(parts[1].split(',')[0], 16) << int(parts[2])
+            if '#48' in o:
+                consts.add(cur)
+    require(calls == {GET_DS, SET_ITEM_API}, f'auto ISO code calls {sorted(map(hex, calls))}')
+    require(ids == AI_IDS | {0x300060B}, f'auto ISO code item ids {sorted(map(hex, ids))}')
+    require(set(AI_TABLES) <= consts, 'auto ISO code: maximum sensitivity tables not referenced')
+    for t, n in AI_TABLES.items():
+        v = [struct.unpack_from('<I', eg1, t - BASE + 8 * k)[0] for k in range(n)]
+        require(v[0] == 120 and v[-1] == 360 and v == sorted(v), f'maximum sensitivity table {t:#x}')
+    require(rows[-2][1:] == ('sub', 'sp, sp, #0x70'), 'auto ISO code: stock first instruction not replayed')
+    sets = [a for a, m, o in rows if m == 'bl' and int(o.split()[-1], 16) == SET_ITEM_API]
+    require(len(sets) == 1, 'auto ISO code: one set-item call expected')
+    return dict(entry=hex(entry), end=hex(hi), site=hex(AI_SITE), ids=sorted(map(hex, ids)))
 
 
 def verify_daily_folder(eg0, eg1, df_lo):

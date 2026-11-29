@@ -1830,7 +1830,8 @@ def build_main(eg, strings_context):
     cf_code = int(cf_where['code']['at'], 16) + cf_where['code']['bytes'] - BASE
     iv_where = fast_interval(img, cs, cf_code)
     df_where = daily_folder(img, ids, cs, int(iv_where['end'], 16) - BASE, int(cf_where['end'], 16) - BASE)
-    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, daily_folder=df_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
+    ai_where = auto_iso(img, cs)
+    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, daily_folder=df_where, auto_iso=ai_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
                                                           text=hex(blk.labels['sl_text'])),
                      focus_end=dict(fs_where, end_bytes=[hex(FS_END0 + REL_SLOT_STEP * k) for k in range(4)],
                                                      frame_site=hex(FS_FRAME_SITE), start_site=hex(FS_START_SITE),
@@ -2707,3 +2708,108 @@ def daily_folder(img, ids, cs, code_at, rec_at):
                 data=hex(va(data_at)), rows=hex(va(rows_at)), table=hex(va(table_at)), pointers=hex(va(evptr_at)),
                 page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(s) for s in DF_SITES],
                 end=hex(va(at)))
+
+
+# ---- h0: Auto ISO dials -------------------------------------------------------------------------------------------
+# ISO button + main command dial (input task 0x40D4654C(main delta, sub delta, flag): the main delta steps ISO through
+# the ISO value table and stores IsoSenseType / IsoSense, the sub delta toggles Auto ISO 0x700060A).  h0: in photo mode
+# (item 0x218C clear) with Auto ISO on, a main delta steps "Auto ISO sensitivity control > Maximum sensitivity"
+# (item 0x300060B, ISO code: 24 per EV, 120 = ISO 100 .. 312 = 25600, 320..336 Hi 0.3..1.0, 360 Hi 2.0) through the
+# stock value table that the menu picker uses for the current ISO step (IsoStep 0x60017F4: 0 -> 1/3 EV, 29 values,
+# 1 -> 1/2 EV, 20 values, else 1 EV, 11 values; tables 0x43A19770 / 0x43A196D0 / 0x43A19858, 8 bytes per entry, value
+# first), clamped at both ends; the stock routine then runs with a zero main delta (the sub dial keeps its stock job).
+AI_AT, AI_LIMIT = 0x89C000, 0x8A0000          # free text after the pre-capture cave's code (copied, executable)
+AI_SITE = 0x40D4654C
+AI_SITE_STOCK = 0xD101C3FF                    # sub sp, sp, #0x70
+ID_MOVIE_FLAG = 0x218C
+ID_AUTO_ISO = 0x700060A
+ID_AUTO_MAX = 0x300060B
+ID_ISO_STEP = 0x60017F4
+AI_TABLES = ((0, 0x43A19770, 29), (1, 0x43A196D0, 20), (None, 0x43A19858, 11))
+
+
+def ai_code(cs, at):
+    b = Block(at)
+    b.label('ai_iso')
+    b.cbz_w(0, 'ai_stock0')
+    b.stp_pre(19, 30, -0x30)
+    b.stp(20, 21, 0x10)
+    b.stp(22, 23, 0x20)
+    b.mov_wr(19, 0)
+    b.mov_wr(20, 1)
+    b.mov_wr(21, 2)
+    _get(b, ID_MOVIE_FLAG)
+    b.cbnz_w(0, 'ai_stock')
+    _get(b, ID_AUTO_ISO)
+    b.cbz_w(0, 'ai_stock')
+    _get(b, ID_ISO_STEP)
+    b.mov_x64(22, AI_TABLES[2][1])
+    b.mov_w(23, AI_TABLES[2][2])
+    b.cmp_wi(0, 1)
+    b.b_cond('ne', 'ai_not_half')
+    b.mov_x64(22, AI_TABLES[1][1])
+    b.mov_w(23, AI_TABLES[1][2])
+    b.label('ai_not_half')
+    b.cbnz_w(0, 'ai_table')
+    b.mov_x64(22, AI_TABLES[0][1])
+    b.mov_w(23, AI_TABLES[0][2])
+    b.label('ai_table')
+    _get(b, ID_AUTO_MAX)                       # w0 = current maximum
+    _r(b, 0x2A1F03E9, 'mov w9, wzr')
+    b.label('ai_find')                         # first entry >= current (last entry if none)
+    _r(b, 0x8B294ECB, 'add x11, x22, w9, uxtw #3')
+    _r(b, 0xB940016A, 'ldr w10, [x11]')
+    _r(b, 0x6B00015F, 'cmp w10, w0')
+    b.b_cond('hs', 'ai_found')
+    _r(b, 0x11000529, 'add w9, w9, #1')
+    _r(b, 0x6B17013F, 'cmp w9, w23')
+    b.b_cond('lo', 'ai_find')
+    _r(b, 0x510006E9, 'sub w9, w23, #1')
+    b.label('ai_found')
+    _r(b, 0x0B130129, 'add w9, w9, w19')       # + main delta (signed)
+    _r(b, 0x7100013F, 'cmp w9, #0')
+    _r(b, 0x1A89B3E9, 'csel w9, wzr, w9, lt')
+    _r(b, 0x510006EA, 'sub w10, w23, #1')
+    _r(b, 0x6B0A013F, 'cmp w9, w10')
+    _r(b, 0x1A89C149, 'csel w9, w10, w9, gt')
+    _r(b, 0x8B294ECB, 'add x11, x22, w9, uxtw #3')
+    _r(b, 0xB9400161, 'ldr w1, [x11]')
+    _r(b, 0x6B00003F, 'cmp w1, w0')
+    b.b_cond('eq', 'ai_used')
+    _load_id(b, 0, ID_AUTO_MAX)
+    b.bl(SET_ITEM)
+    b.label('ai_used')
+    b.mov_w(19, 0)                             # main delta consumed
+    b.label('ai_stock')
+    b.mov_wr(0, 19)
+    b.mov_wr(1, 20)
+    b.mov_wr(2, 21)
+    b.ldp(22, 23, 0x20)
+    b.ldp(20, 21, 0x10)
+    b.ldp_post(19, 30, 0x30)
+    b.label('ai_stock0')
+    _r(b, AI_SITE_STOCK, 'sub sp, sp, #0x70')
+    b.b(AI_SITE + 4)
+    listing = b.listing(cs)
+    for index, text in getattr(b, 'expect', {}).items():
+        if _norm(listing[index][2]) != _norm(text):
+            raise ValueError(f'auto ISO code raw word {index}: {listing[index][2]!r} != {text!r}')
+    return b, b.bytes(), listing
+
+
+def auto_iso(img, cs):
+    """h0: ISO button + main dial sets the Auto ISO maximum sensitivity while Auto ISO is on (see AI_* above)."""
+    for step, table, count in AI_TABLES:
+        values = [struct.unpack_from('<I', img.old, table - BASE + 8 * k)[0] for k in range(count)]
+        require(values[0] == 120 and values[-1] == 360 and values == sorted(values) and len(set(values)) == count,
+                f'stock maximum sensitivity table {table:#x} differs')
+    require(img.u32(AI_SITE - BASE) == AI_SITE_STOCK, 'stock ISO dial routine differs')
+    code, code_bytes, listing = ai_code(cs, va(AI_AT))
+    require(AI_AT + len(code_bytes) <= AI_LIMIT, 'auto ISO code area too small')
+    img.put(AI_AT, code_bytes, 'code: Auto ISO dials (ISO button + main dial -> maximum sensitivity)', expect_zero=True)
+    img.put(AI_SITE - BASE, struct.pack('<I', _b_word(AI_SITE, code.labels['ai_iso'])),
+            'ISO button dial routine entry -> ai_iso (maximum sensitivity while Auto ISO is on)',
+            expect=struct.pack('<I', AI_SITE_STOCK))
+    return dict(code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
+                          listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
+                site=hex(AI_SITE), end=hex(va(AI_AT) + len(code_bytes)))
