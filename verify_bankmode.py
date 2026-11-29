@@ -200,7 +200,10 @@ LOSSLESS_HE_WORDS = {0x409F0D04: (0x121E794A, 0x521F014A), 0x409F0DD4: (0x121E79
                      0x409F0E94: (0x121E7929, 0x521F0129), 0x409F1738: (0x121E7A10, 0x521F0210)}
 
 
-def precapture_windows(eg0, eg1, lossless_he=False):
+STOP_BUDGET_US, STOP_BUDGET_WORDS = 1500000, (0x409F08CC, 0x409F08D4, 0x409F08DC)
+
+
+def precapture_windows(eg0, eg1, lossless_he=False, budget_us=STOP_BUDGET_US):
     """--precapture: the toolkit v0.4.0 pre-capture edits (resources/precapture-v0.4.0.json, from the v0.4.0 toolkit's
     combinations.json): each window must hold exactly the reviewed bytes (old and new SHA-256)."""
     recipe = json.loads((Path(__file__).resolve().parent / 'resources/precapture-v0.4.0.json').read_text())
@@ -214,6 +217,14 @@ def precapture_windows(eg0, eg1, lossless_he=False):
                 o = va_ - BASE - at
                 require(0 <= o < n and struct.unpack_from('<I', got, o)[0] == new, f'lossless-HE word {va_:#x}')
                 struct.pack_into('<I', got, o, old)
+        if row['purpose'] == 'pre-capture code':
+            # the stop budget: three `mov w8, #byte` of set32(q+0x68, DEFAULT_BUDGET), byte 3 stays `strb wzr`
+            require(0 < budget_us < 1 << 24, 'stop budget')
+            for k, va_ in enumerate(STOP_BUDGET_WORDS):
+                o = va_ - BASE - at
+                require(struct.unpack_from('<I', got, o)[0] == 0x52800008 | (((budget_us >> 8 * k) & 0xFF) << 5),
+                        f'stop budget word {va_:#x}')
+                struct.pack_into('<I', got, o, 0x52800008 | (((STOP_BUDGET_US >> 8 * k) & 0xFF) << 5))
         require(sha(eg0[at:at + n]) == row['old_sha256'] and sha(bytes(got)) == row['new_sha256'],
                 f'pre-capture window {at:#x} differs from the reviewed recipe')
         out[f'pre-capture {at:#x}'] = (at, n)
@@ -233,7 +244,7 @@ def pixelshift_windows(eg0, eg1):
     return out
 
 
-def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False, lossless_he=False):
+def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False, lossless_he=False, budget_us=STOP_BUDGET_US):
     require_official_input(stock_raw)
     ref, new = Package(stock_raw), Package(out_raw)
     require(len(new.eg) == len(ref.eg) and binascii.crc_hqx(new.eg, 0) == 0, 'EG length or CRC')
@@ -244,7 +255,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
     ident = f'{version}.{tag}'.encode()
     require(eg1[0x14EAA90:0x14EAA98] == ident and eg1[len(eg1) - 11:len(eg1) - 3] == ident, 'identity text')
     allowed = windows(version, tag, len(eg1), eg0)
-    pc = precapture_windows(eg0, eg1, lossless_he) if precapture else {}
+    pc = precapture_windows(eg0, eg1, lossless_he, budget_us) if precapture else {}
     pc.update(pixelshift_windows(eg0, eg1) if pixelshift else {})
     require(not any(a < s + n and s < a + m for a, m in pc.values() for s, n in allowed.values()),
             'pre-capture window overlaps a menu-bank window')
@@ -787,7 +798,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
     df = verify_daily_folder(eg0, eg1, df_lo)
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
-    return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
+    return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), stop_budget_us=budget_us if precapture else None, changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
                 gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
 
 
@@ -898,9 +909,10 @@ def main():
     ap.add_argument('--precapture', action='store_true', help='the output includes the toolkit pre-capture feature')
     ap.add_argument('--pixelshift', action='store_true', help='the output includes the toolkit pixel-shift merge')
     ap.add_argument('--lossless-he', action='store_true', help='with --precapture: built with --lossless-he')
+    ap.add_argument('--stop-budget', type=float, default=STOP_BUDGET_US / 1e6, help='with --precapture: built with --stop-budget')
     a = ap.parse_args()
     print(json.dumps(verify(a.stock.read_bytes(), a.output.read_bytes(), a.version, a.tag, a.precapture, a.pixelshift,
-                            a.lossless_he), indent=2))
+                            a.lossless_he, round(a.stop_budget * 1e6)), indent=2))
 
 
 if __name__ == '__main__':

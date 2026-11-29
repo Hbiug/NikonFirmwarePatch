@@ -84,6 +84,23 @@ Notes
 
 Firmware sites (all in 3.11 addresses): page step 0x405EB7F8, OK handler 0x405EBB14 / 0x405EBB28 / 0x405EBB34, Interval row text 0x405F5008..0x405F5024 (sub-second form only with hours and minutes at 0), start check 0x40FB2220, shot timing 0x40FBDEFC and 0x40FBDF5C, time to next shot 0x40FCAD3C (guard code after the Custom frame code in the GUI area). The harness `tests/interval_harness` runs the changed routines from the built image under QEMU with stubs for what they call (25 checks); run against the official image it detects the stock behaviour, including the endless loop.
 
+## Pre-capture stop budget (g1)
+
+`--stop-budget SECONDS` (with `--precapture`) changes the toolkit's sticky-stop time limit. In the reviewed v0.4.0 code a retained pre-capture NEF whose stock write call takes 1.5 s or longer creates `Z8PRESTP.BIN` on that card, and from then on every C15 / C30 frame on that card is recorded as JPEG (the file is never deleted by the camera). g1 uses **3 s**. A failed or missing NEF write still creates the file at once.
+
+- The limit is `DEFAULT_BUDGET`, stored once per frame (`set32(q+0x68, DEFAULT_BUDGET)` in `precapture_tdec_release`) and compared by both write paths. It is compiled as byte stores; the patch changes the three `mov w8, #byte` immediates at `0x409F08CC / D4 / DC` (1,500,000 µs `60 E3 16` -> 3,000,000 µs `C0 C6 2D`; the fourth byte stays `strb wzr`). Nothing else in the pre-capture code changes; the verifier checks exactly these three words.
+- **Delete `Z8PRESTP.BIN`** from the card root (both cards if used) after flashing: an existing stop file keeps the card on JPEG whatever the limit.
+- A longer limit means a slow write is tolerated longer instead of stopping RAW; the camera waits for the buffer in the meantime (the stock buffer accounting is unchanged). The toolkit author's original configuration file accepted 0.2 .. 5 s.
+
+Build:
+
+```sh
+python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag g1 --precapture --lossless-he --stop-budget 3 --pixelshift --output build/bank-photo
+python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag g1 --precapture --lossless-he --stop-budget 3 --pixelshift
+```
+
+Expected: `Z_8_0420.bin`, SHA-256 `25223ee464e36f4c62dea5f90ab1a3067b4184e6e0c9c191ff76469158a8cdc7`. Against g0 the EG differs only in those three words, the identity text and the CRC.
+
 ## One folder per day (g0)
 
 Photo shooting menu › **Storage folder** › **Name folders by date** (new fourth row, under *Select folder from list*). OK switches it ON / OFF; the setting is global (not per bank) and survives power-off like the menu-bank switch (padding byte after item WbMovieSameStill; factory reset = OFF).

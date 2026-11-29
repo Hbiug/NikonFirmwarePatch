@@ -36,6 +36,26 @@ LOSSLESS_HE_WORDS = {0x409F0D04: (0x121E794A, 0x521F014A), 0x409F0DD4: (0x121E79
                      0x409F0E94: (0x121E7929, 0x521F0129), 0x409F1738: (0x121E7A10, 0x521F0210)}
 PRECAPTURE_CODE_VA = 0x409F0000
 
+# --stop-budget SECONDS: the reviewed code's DEFAULT_BUDGET (1.5 s, "about 3x the 18 MB write at 39 MB/s"): a retained
+# pre-capture NEF whose stock write call takes that long creates Z8PRESTP.BIN (sticky stop: that card records JPEG
+# from then on). The only place it is set is precapture_tdec_release, set32(q+0x68, DEFAULT_BUDGET), compiled as
+# four byte stores; the three non-zero bytes come from `mov w8, #imm` (the fourth is `strb wzr, [x19, #0x6b]`).
+# The record's budget is what both write paths compare (p->budget). Failed and missing writes still stop.
+STOP_BUDGET_US = 1500000
+STOP_BUDGET_WORDS = (0x409F08CC, 0x409F08D4, 0x409F08DC)     # mov w8, #byte0 / #byte1 / #byte2
+
+
+def stop_budget(code, us):
+    require(200000 <= us <= 10000000, 'stop budget must be 0.2 .. 10 s')
+    out = bytearray(code)
+    for k, at in enumerate(STOP_BUDGET_WORDS):
+        o = at - PRECAPTURE_CODE_VA
+        old = 0x52800008 | (((STOP_BUDGET_US >> (8 * k)) & 0xFF) << 5)
+        require(struct.unpack_from('<I', out, o)[0] == old, f'pre-capture code word {at:#x} is not the reviewed one')
+        struct.pack_into('<I', out, o, 0x52800008 | (((us >> (8 * k)) & 0xFF) << 5))
+    require(out[0x900:0x904] == bytes.fromhex('7fae0139'), 'budget byte 3 store (strb wzr, [x19, #0x6b]) moved')
+    return bytes(out)
+
 
 def lossless_he(code):
     out = bytearray(code)
@@ -46,7 +66,7 @@ def lossless_he(code):
     return bytes(out)
 
 
-def add_precapture(img, eg, he_for_lossless=False):
+def add_precapture(img, eg, he_for_lossless=False, budget_us=STOP_BUDGET_US):
     """The toolkit v0.4.0 pre-capture (part of its photo-tools group): reviewed code bytes and reviewed edit list
     (resources/precapture-v0.4.0.json, taken from the v0.4.0 toolkit's compiled.json and combinations.json)."""
     from z8precapture_v040.patcher import edits
@@ -65,19 +85,23 @@ def add_precapture(img, eg, he_for_lossless=False):
     mine = [dict(offset=hex(e['offset']), bytes=len(e['new']), purpose=e['purpose'],
                  old_sha256=sha(eg[e['offset']:e['offset'] + len(e['new'])]), new_sha256=sha(e['new'])) for e in rows]
     require(mine == recipe['edits'], 'Pre-capture edits differ from the reviewed v0.4.0 recipe')
-    if he_for_lossless:
-        rows = edits(lossless_he(code), recipe['symbols'])
+    if he_for_lossless or budget_us != STOP_BUDGET_US:
+        changed = lossless_he(code) if he_for_lossless else code
+        changed = stop_budget(changed, budget_us) if budget_us != STOP_BUDGET_US else changed
+        rows = edits(changed, recipe['symbols'])
         require([(e['offset'], len(e['new'])) for e in rows] == [(int(r['offset'], 16), r['bytes']) for r in recipe['edits']],
                 'Pre-capture windows moved')
     for e in rows:
         require(all(not (e['offset'] < o['end'] and o['offset'] < e['offset'] + len(e['new'])) for o in img.edits),
                 f'Pre-capture edit {e["offset"]:#x} overlaps a menu-bank edit')
         img.put(e['offset'], e['new'], 'precapture: ' + e['purpose'] +
-                (' (lossless -> HE: 4 words)' if he_for_lossless and e['purpose'] == 'pre-capture code' else ''))
+                (' (lossless -> HE: 4 words)' if he_for_lossless and e['purpose'] == 'pre-capture code' else '') +
+                (f' (stop budget {budget_us / 1e6:g} s: 3 words)' if budget_us != STOP_BUDGET_US and e['purpose'] == 'pre-capture code' else ''))
     return dict(code_sha256=recipe['code']['sha256'], code_bytes=len(code), edits=len(rows),
                 recipe='toolkit v0.4.0 pre-capture (photo-tools group)',
                 lossless='HE' if he_for_lossless else 'HE* (v0.4.0)',
-                lossless_he_words=[hex(a) for a in LOSSLESS_HE_WORDS] if he_for_lossless else [])
+                lossless_he_words=[hex(a) for a in LOSSLESS_HE_WORDS] if he_for_lossless else [],
+                stop_budget_us=budget_us, stop_budget_words=[hex(a) for a in STOP_BUDGET_WORDS] if budget_us != STOP_BUDGET_US else [])
 
 
 PIXELSHIFT_RECIPE = Path(__file__).resolve().parent / 'resources/pixelshift-v0.4.0.json'
@@ -115,7 +139,7 @@ def add_pixelshift(img, eg, strings):
                 strings=list(range(3142, 3147)), recipe='toolkit v0.4.0 pixel shift (photo-tools group)')
 
 
-def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=False):
+def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=False, budget_us=STOP_BUDGET_US):
     require(len(eg) == 81807711 and sha(eg) == STOCK_EG_SHA, 'Incompatible input: exact original C3.11 EG required')
     require(re.fullmatch(r'[a-z][0-9]', tag), 'Tag must be a lowercase letter and digit')
     public = public_words(version)
@@ -126,7 +150,7 @@ def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=Fal
     strings = shared.Strings()
     img, detail = bp.build_main(eg, strings)
     if precapture:
-        detail['precapture'] = add_precapture(img, eg, lossless_he_)
+        detail['precapture'] = add_precapture(img, eg, lossless_he_, budget_us)
     if pixelshift:
         detail['pixelshift'] = add_pixelshift(img, eg, strings)
     detail['shared_strings'] = strings.emit(img)
@@ -161,6 +185,8 @@ def main():
                     help="Also add the toolkit v0.4.0 RAW pre-capture (needs resources/precapture-v0.4.0.bin, see README)")
     ap.add_argument('--lossless-he', action='store_true',
                     help='With --precapture: RAW recording "lossless compressed" records HE in C15/C30 (v0.4.0: HE*)')
+    ap.add_argument('--stop-budget', type=float, default=STOP_BUDGET_US / 1e6, metavar='SECONDS',
+                    help='With --precapture: write time that creates Z8PRESTP.BIN (reviewed code: 1.5 s; 0.2 .. 10)')
     ap.add_argument('--pixelshift', action='store_true',
                     help="Also add the toolkit v0.4.0 in-camera pixel-shift merge (needs resources/pixelshift-v0.4.0.bin and "
                          "resources/pixelshift-af-v0.4.0.bin, see README)")
@@ -172,7 +198,9 @@ def main():
     require_official_input(data)
     package = Package(data)
     require(a.precapture or not a.lossless_he, '--lossless-he needs --precapture')
-    eg, report = build(package.eg, a.version, a.tag, a.precapture, a.pixelshift, a.lossless_he)
+    budget_us = round(a.stop_budget * 1e6)
+    require(a.precapture or budget_us == STOP_BUDGET_US, '--stop-budget needs --precapture')
+    eg, report = build(package.eg, a.version, a.tag, a.precapture, a.pixelshift, a.lossless_he, budget_us)
     module_name = 'eg2070_' + a.version.replace('.', '') + a.tag + '.bi'
     packet, checked = package.replace_eg(eg, module_name)
     name = 'Z_8_' + a.version.replace('.', '') + '.bin'
