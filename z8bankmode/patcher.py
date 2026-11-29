@@ -2726,6 +2726,26 @@ ID_AUTO_ISO = 0x700060A
 ID_AUTO_MAX = 0x300060B
 ID_ISO_STEP = 0x60017F4
 AI_TABLES = ((0, 0x43A19770, 29), (1, 0x43A196D0, 20), (None, 0x43A19858, 11))
+# Free command dial in A mode (the dial that sets neither aperture nor anything else): the input task's dial dispatcher
+# 0x40D2EA54 reaches the easy exposure compensation step at 0x40D2F094 with w28 = Easy exposure compensation
+# (0x2001713), w20 = remaining dial delta, w23 / w25 = sub / main dial deltas, and leaves at once when easy EC is off
+# (cbz w28, 0x40D2F938).  h0 replaces that test: with easy EC on, the stock path runs unchanged; with it off, in photo
+# mode, A (0x2123 == 0x1F), Auto ISO on and outside the cases the stock path also skips (0x4004402 != 0), the free
+# dial (sub when "Customize command dials > Swap main/sub > Exposure setting" is on for A (0x2001A46), else main; the
+# same choice the stock easy-EC call makes) steps "Auto ISO sensitivity control > Minimum shutter speed": the type
+# item 0x200060E becomes manual (1; 0 = Auto) and the value 0x2000610 (shutter code, 24 per EV, 0 = 1 s, 120 = 1/30 s)
+# moves through the 60-entry table the menu uses (0x42B28508, fastest first: 1/32000 .. 30 s), clamped at both ends;
+# a positive delta is one step faster.
+MS_SITE = 0x40D2F094
+MS_SITE_STOCK = 0x3400453C                    # cbz w28, 0x40d2f938
+MS_EXIT = 0x40D2F938
+ID_INPUT_BUSY = 0x4004402
+ID_EXPOSURE_MODE = 0x2123
+EXPOSURE_A = 0x1F
+ID_SWAP_A = 0x2001A46
+ID_MIN_TYPE = 0x200060E
+ID_MIN_VALUE = 0x2000610
+MS_TABLE, MS_COUNT = 0x42B28508, 60
 
 
 def ai_code(cs, at):
@@ -2790,6 +2810,66 @@ def ai_code(cs, at):
     b.label('ai_stock0')
     _r(b, AI_SITE_STOCK, 'sub sp, sp, #0x70')
     b.b(AI_SITE + 4)
+    # ---- free dial in A: minimum shutter speed
+    b.label('ms_free')
+    b.cbz_w(28, 'ms_off')
+    b.b(MS_SITE + 4)                           # easy EC on: stock path
+    b.label('ms_off')
+    b.stp_pre(19, 30, -0x30)
+    b.stp(20, 21, 0x10)
+    b.str_x(22, 31, 0x20)
+    _get(b, ID_INPUT_BUSY)
+    b.cbnz_w(0, 'ms_done')
+    _get(b, ID_MOVIE_FLAG)
+    b.cbnz_w(0, 'ms_done')
+    _get(b, ID_EXPOSURE_MODE)
+    b.cmp_wi(0, EXPOSURE_A)
+    b.b_cond('ne', 'ms_done')
+    _get(b, ID_AUTO_ISO)
+    b.cbz_w(0, 'ms_done')
+    _get(b, ID_SWAP_A)
+    _r(b, 0x7100001F, 'cmp w0, #0')
+    _r(b, 0x1A970333, 'csel w19, w25, w23, eq')  # free dial delta: main unless swapped (then sub)
+    b.cbz_w(19, 'ms_done')
+    _get(b, ID_MIN_TYPE)
+    b.mov_wr(21, 0)
+    _get(b, ID_MIN_VALUE)
+    b.mov_wr(20, 0)
+    b.mov_x64(9, MS_TABLE)
+    _r(b, 0x2A1F03EA, 'mov w10, wzr')
+    b.label('ms_find')                         # first entry <= current (table is fastest first)
+    _r(b, 0x8B2A4D2B, 'add x11, x9, w10, uxtw #3')
+    _r(b, 0xB940016C, 'ldr w12, [x11]')
+    _r(b, 0x6B14019F, 'cmp w12, w20')
+    b.b_cond('le', 'ms_found')
+    _r(b, 0x1100054A, 'add w10, w10, #1')
+    _r(b, 0x7100F15F, 'cmp w10, #0x3c')
+    b.b_cond('lo', 'ms_find')
+    _r(b, 0x5280076A, 'mov w10, #0x3b')
+    b.label('ms_found')
+    _r(b, 0x4B13014A, 'sub w10, w10, w19')       # positive delta: faster (lower index)
+    _r(b, 0x7100015F, 'cmp w10, #0')
+    _r(b, 0x1A8AB3EA, 'csel w10, wzr, w10, lt')
+    _r(b, 0x7100ED5F, 'cmp w10, #0x3b')
+    _r(b, 0x5280076C, 'mov w12, #0x3b')
+    _r(b, 0x1A8AC18A, 'csel w10, w12, w10, gt')
+    _r(b, 0x8B2A4D2B, 'add x11, x9, w10, uxtw #3')
+    _r(b, 0xB9400176, 'ldr w22, [x11]')
+    b.cbnz_w(21, 'ms_manual')
+    _load_id(b, 0, ID_MIN_TYPE)
+    b.mov_w(1, 1)
+    b.bl(SET_ITEM)
+    b.label('ms_manual')
+    _r(b, 0x6B1402DF, 'cmp w22, w20')
+    b.b_cond('eq', 'ms_done')
+    _load_id(b, 0, ID_MIN_VALUE)
+    b.mov_wr(1, 22)
+    b.bl(SET_ITEM)
+    b.label('ms_done')
+    b.ldr_x(22, 31, 0x20)
+    b.ldp(20, 21, 0x10)
+    b.ldp_post(19, 30, 0x30)
+    b.b(MS_EXIT)
     listing = b.listing(cs)
     for index, text in getattr(b, 'expect', {}).items():
         if _norm(listing[index][2]) != _norm(text):
@@ -2804,12 +2884,19 @@ def auto_iso(img, cs):
         require(values[0] == 120 and values[-1] == 360 and values == sorted(values) and len(set(values)) == count,
                 f'stock maximum sensitivity table {table:#x} differs')
     require(img.u32(AI_SITE - BASE) == AI_SITE_STOCK, 'stock ISO dial routine differs')
+    require(img.u32(MS_SITE - BASE) == MS_SITE_STOCK, 'stock free-dial easy EC test differs')
+    ms = [struct.unpack_from('<i', img.old, MS_TABLE - BASE + 8 * k)[0] for k in range(MS_COUNT)]
+    require(ms[0] == 336 and ms[-1] == -120 and ms == sorted(ms, reverse=True) and len(set(ms)) == MS_COUNT,
+            'stock minimum shutter speed table differs')
     code, code_bytes, listing = ai_code(cs, va(AI_AT))
     require(AI_AT + len(code_bytes) <= AI_LIMIT, 'auto ISO code area too small')
     img.put(AI_AT, code_bytes, 'code: Auto ISO dials (ISO button + main dial -> maximum sensitivity)', expect_zero=True)
     img.put(AI_SITE - BASE, struct.pack('<I', _b_word(AI_SITE, code.labels['ai_iso'])),
             'ISO button dial routine entry -> ai_iso (maximum sensitivity while Auto ISO is on)',
             expect=struct.pack('<I', AI_SITE_STOCK))
+    img.put(MS_SITE - BASE, struct.pack('<I', _b_word(MS_SITE, code.labels['ms_free'])),
+            'A-mode free dial, easy exposure compensation off -> ms_free (Auto ISO minimum shutter speed)',
+            expect=struct.pack('<I', MS_SITE_STOCK))
     return dict(code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
-                site=hex(AI_SITE), end=hex(va(AI_AT) + len(code_bytes)))
+                sites=[hex(AI_SITE), hex(MS_SITE)], end=hex(va(AI_AT) + len(code_bytes)))
