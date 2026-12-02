@@ -5,7 +5,7 @@
 Loads the patch's code (0x409FC000..0x40A00000) and the stock minimum shutter speed table from the EG image of the
 given package at their real addresses (the stock routines and continuations it reaches are stubs, see harness.c /
 link.ld).  The entry points are read from the image itself: the targets of the branches at 0x40D4CD14, 0x40D4CDE0
-and 0x40D2F094.  With
+and 0x40D4654C.  With
 --stock the official image is used: the sites hold their stock instructions, so the entries are the sites themselves,
 which are not loaded, and the checks must fail (the harness's own negative control).
 """
@@ -37,13 +37,13 @@ def main():
     a = ap.parse_args()
     eg = Package(a.package.read_bytes()).eg
     pr, rl, ms, dl = target(eg, PRESS_SITE), target(eg, RELEASE_SITE), target(eg, MS_SITE), target(eg, DIAL_SITE)
-    print(f'ISO hold press {pr:#x}, release {rl:#x}, free dial {ms:#x}')
+    print(f'ISO hold press {pr:#x}, release {rl:#x}, ISO dial {dl:#x}')
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         run = lambda *c: subprocess.run(c, check=True)
         run('clang', '--target=aarch64-none-elf', '-O1', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
             '-mgeneral-regs-only', '-mstrict-align', '-fno-pic', '-fno-asynchronous-unwind-tables',
-            f'-DDIAL_ENTRY={dl:#x}UL', f'-DPRESS_ENTRY={pr:#x}UL', f'-DRELEASE_ENTRY={rl:#x}UL', f'-DMS_ENTRY={ms:#x}UL', '-c', str(HERE / 'harness.c'), '-o', str(d / 'h.o'))
+            f'-DDIAL_ENTRY={dl:#x}UL', f'-DPRESS_ENTRY={pr:#x}UL', f'-DRELEASE_ENTRY={rl:#x}UL', '-c', str(HERE / 'harness.c'), '-o', str(d / 'h.o'))
         run('ld.lld', '-T', str(HERE / 'link.ld'), '-o', str(d / 'h.elf'), str(d / 'h.o'))
         loaders = []
         for lo, hi in SLICES:

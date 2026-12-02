@@ -145,7 +145,6 @@ def windows(version, tag, n, stock):
         'ISO hold press store': (IP_PRESS - BASE, 4),
         'ISO hold release store': (IP_RELEASE - BASE, 4),
         'ISO dial routine entry': (IP_DIAL - BASE, 4),
-        'A-mode free dial easy EC test': (MS_SITE - BASE, 4),
     }
     for k in range(64):
         e, a = struct.unpack_from('<2Q', stock, FS_MENU_TABLE - BASE + 32 * k)
@@ -284,7 +283,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
               {f'daily folder release check {a:#x}' for a in DF_SITES} | \
-              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'ISO dial routine entry', 'A-mode free dial easy EC test'} | set(pc)
+              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'ISO dial routine entry'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -817,9 +816,9 @@ IP_RAM = 0xA10002F10
 IP_DIAL, IP_DIAL_STOCK = 0x40D4654C, 0xD101C3FF          # sub sp, sp, #0x70
 IP_INDEX = 0xA0321EFC4
 IP_TABLE_FN, IP_SET_ITEMS = 0x40D4E26C, 0x40D52770
-AI_IDS = {0x218C, 0x700060A, 0x60017D7, 0x7000201, 0x300060B, 0x4004402, 0x2123, 0x2001A46, 0x200060E, 0x2000610}
+AI_IDS = {0x218C, 0x700060A, 0x60017D7, 0x7000201, 0x300060B, 0x2123, 0x200060E, 0x2000610}
 AI_SET_IDS = [0x300060B, 0x200060E, 0x2000610]
-MS_SITE, MS_SITE_STOCK, MS_EXIT = 0x40D2F094, 0x3400453C, 0x40D2F938   # cbz w28, 0x40d2f938 (easy EC off: leave)
+MS_SITE, MS_SITE_STOCK = 0x40D2F094, 0x3400453C   # h0..h2 free-dial site: must be stock again (h3)
 MS_TABLE, MS_COUNT = 0x42B28508, 60
 SET_ITEM_API = 0x410D61D0
 GET_DS = 0x41012C84
@@ -832,10 +831,11 @@ def _branch_target(word, at):
 
 def verify_auto_iso(eg0, eg1):
     """h1 checks, independent of the builder: the three entry branches, code shape, calls, item ids, stores, exits."""
-    for site, stock in ((IP_PRESS, IP_PRESS_STOCK), (IP_RELEASE, IP_RELEASE_STOCK), (IP_DIAL, IP_DIAL_STOCK), (MS_SITE, MS_SITE_STOCK)):
+    require(eg1[MS_SITE - BASE:MS_SITE - BASE + 4] == eg0[MS_SITE - BASE:MS_SITE - BASE + 4], 'free-dial easy EC test must be stock (h3)')
+    for site, stock in ((IP_PRESS, IP_PRESS_STOCK), (IP_RELEASE, IP_RELEASE_STOCK), (IP_DIAL, IP_DIAL_STOCK)):
         require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock, f'stock instruction at {site:#x} differs')
     entries = {}
-    for site in (IP_PRESS, IP_RELEASE, IP_DIAL, MS_SITE):
+    for site in (IP_PRESS, IP_RELEASE, IP_DIAL):
         word = struct.unpack_from('<I', eg1, site - BASE)[0]
         require(word >> 26 == 0b000101, f'{site:#x} is not a branch')
         entries[site] = _branch_target(word, site)
@@ -853,7 +853,7 @@ def verify_auto_iso(eg0, eg1):
     by = {a: (m, o) for a, m, o in rows}
     # the stock stores are replayed: first instruction of the press code, last but one of the release code
     require(by[entries[IP_PRESS]] == ('str', 'w26, [x29]'), 'press: stock store not replayed first')
-    exits = {IP_PRESS + 4, IP_RELEASE + 4, IP_DIAL + 4, MS_SITE + 4, MS_EXIT}
+    exits = {IP_PRESS + 4, IP_RELEASE + 4, IP_DIAL + 4}
     dial_tail = [a for a, m, o in rows if m == 'b' and o == hex(IP_DIAL + 4)]
     require(len(dial_tail) == 1 and by[dial_tail[0] - 4] == ('sub', 'sp, sp, #0x70'), 'ISO dial routine: stock first instruction not replayed')
     require(by[entries[IP_DIAL]][0] == 'cbz' and by[entries[IP_DIAL]][1].startswith('w1,'), 'ISO dial routine: only a sub delta is handled')
@@ -897,9 +897,6 @@ def verify_auto_iso(eg0, eg1):
     require({IP_RAM, IP_INDEX, MS_TABLE} <= consts, 'auto ISO code: state / index / table addresses')
     v = [struct.unpack_from('<i', eg1, MS_TABLE - BASE + 8 * k)[0] for k in range(MS_COUNT)]
     require(v[0] == 336 and v[-1] == -120 and v == sorted(v, reverse=True), 'minimum shutter speed table')
-    ms = entries[MS_SITE]
-    require(by[ms][0] == 'cbz' and by[ms][1].startswith('w28,') and by[ms + 4] == ('b', hex(MS_SITE + 4)),
-            'free dial: easy EC on must take the stock path first')
     return dict(entries={hex(k): hex(v) for k, v in entries.items()}, end=hex(hi), ids=sorted(map(hex, ids)))
 
 

@@ -2731,10 +2731,9 @@ AI_AT, AI_LIMIT = 0x89C000, 0x8A0000          # free text after the pre-capture 
 IP_PRESS, IP_PRESS_STOCK = 0x40D4CD14, 0xB90003BA          # str w26, [x29]
 IP_RELEASE, IP_RELEASE_STOCK = 0x40D4CDE0, 0xB90003BF      # str wzr, [x29]
 IP_HOLD_ISO = 5
-# h2: switching Auto ISO off during the hold (ISO + sub dial) shows the saved ISO setting again at once: the ISO dial
-# routine 0x40D4654C(main delta, sub delta, flag) toggles Auto ISO on a sub delta; its first instruction (`sub sp, sp,
-# #0x70`) becomes a branch to ip_dial, which, on a sub delta with a swap recorded, restores the saved ISO (table index
-# included) and clears the swap before the stock routine runs (the maximum is not changed).
+# ISO dial routine 0x40D4654C(main delta, sub delta, flag): its first instruction (`sub sp, sp, #0x70`) becomes a branch
+# to ip_dial (h3: ISO + sub dial = minimum shutter speed, see the MS_* notes below).  h2 used it to restore the saved
+# ISO when Auto ISO was switched off during the hold; with h3 the sub dial no longer switches Auto ISO off.
 IP_DIAL, IP_DIAL_STOCK = 0x40D4654C, 0xD101C3FF
 IP_INDEX = 0xA0321EFC4
 IP_TABLE_FN = 0x40D4E26C
@@ -2748,23 +2747,16 @@ ID_AUTO_MAX = 0x300060B
 ID_ISO_TYPE, ID_ISO = 0x7000200, 0x7000201
 ID_RECALL = 0x60017D7
 MAX_LO, MAX_HI = 120, 360
-# Free command dial in A mode (the dial that sets neither aperture nor anything else): the input task's dial dispatcher
-# 0x40D2EA54 reaches the easy exposure compensation step at 0x40D2F094 with w28 = Easy exposure compensation
-# (0x2001713), w20 = remaining dial delta, w23 / w25 = sub / main dial deltas, and leaves at once when easy EC is off
-# (cbz w28, 0x40D2F938).  h0 replaces that test: with easy EC on, the stock path runs unchanged; with it off, in photo
-# mode, A (0x2123 == 0x1F), Auto ISO on and outside the cases the stock path also skips (0x4004402 != 0), the free
-# dial (sub when "Customize command dials > Swap main/sub > Exposure setting" is on for A (0x2001A46), else main; the
-# same choice the stock easy-EC call makes) steps "Auto ISO sensitivity control > Minimum shutter speed": the type
-# item 0x200060E becomes manual (1; 0 = Auto) and the value 0x2000610 (shutter code, 24 per EV, 0 = 1 s, 120 = 1/30 s)
-# moves through the 60-entry table the menu uses (0x42B28508, fastest first: 1/32000 .. 30 s), clamped at both ends;
-# a positive delta is one step faster.
-MS_SITE = 0x40D2F094
-MS_SITE_STOCK = 0x3400453C                    # cbz w28, 0x40d2f938
-MS_EXIT = 0x40D2F938
-ID_INPUT_BUSY = 0x4004402
+# h3: ISO button + SUB dial sets "Auto ISO sensitivity control > Minimum shutter speed" when Auto ISO is on, in P and A
+# (photo).  (h0..h2 used the A-mode free dial with Easy exposure compensation off; removed, the free dial is stock.)
+# ip_dial (ISO dial routine entry 0x40D4654C, see above): a sub delta with photo, Auto ISO on and exposure mode P / A
+# (0x2123 == 0x1D / 0x1F) steps the minimum shutter speed and is then removed from the stock call (no Auto ISO toggle);
+# otherwise (Auto ISO off: the stock toggle switches it on; S / M; movie) the stock routine gets it unchanged.  Step: the
+# type item 0x200060E becomes manual (1; 0 = Auto) and the value 0x2000610 (shutter code, 24 per EV, 0 = 1 s, 120 =
+# 1/30 s) moves through the 60-entry table the menu uses (0x42B28508, fastest first: 1/32000 .. 30 s), clamped at both
+# ends; a positive delta (the routine's own sign) is one step faster.
 ID_EXPOSURE_MODE = 0x2123
-EXPOSURE_A = 0x1F
-ID_SWAP_A = 0x2001A46
+EXPOSURE_P, EXPOSURE_A = 0x1D, 0x1F
 ID_MIN_TYPE = 0x200060E
 ID_MIN_VALUE = 0x2000610
 MS_TABLE, MS_COUNT = 0x42B28508, 60
@@ -2813,12 +2805,10 @@ def ai_code(cs, at):
     b.label('ip_dial')
     b.cbz_w(1, 'ip_dial_stock')
     _ip_save(b)
-    b.mov_x64(8, IP_RAM)
-    b.ldr_w(9, 8)
-    b.cbz_w(9, 'ip_dial_out')
-    b.str_w(31, 8)
-    b.ldr_w(0, 8, 4)
-    b.bl('ip_set_iso')
+    b.mov_wr(0, 1)
+    b.bl('ms_dial')
+    b.cbz_w(0, 'ip_dial_out')
+    b.str_x(31, 31, 8)                         # sub delta used: the stock routine gets 0 (saved x1)
     b.label('ip_dial_out')
     _ip_load(b)
     b.label('ip_dial_stock')
@@ -2934,27 +2924,23 @@ def ai_code(cs, at):
     b.ldp(20, 21, 0x10)
     b.ldp_post(19, 30, 0x40)
     b.ret()
-    # ---- free dial in A: minimum shutter speed
-    b.label('ms_free')
-    b.cbz_w(28, 'ms_off')
-    b.b(MS_SITE + 4)                           # easy EC on: stock path
-    b.label('ms_off')
+    # -- ms_dial(w0 = sub delta) -> w0 = 1 when used: photo, Auto ISO on, P / A -> step the minimum shutter speed
+    b.label('ms_dial')
     b.stp_pre(19, 30, -0x30)
     b.stp(20, 21, 0x10)
     b.str_x(22, 31, 0x20)
-    _get(b, ID_INPUT_BUSY)
-    b.cbnz_w(0, 'ms_done')
+    b.mov_wr(19, 0)
+    b.mov_w(22, 0)                             # result
     _get(b, ID_MOVIE_FLAG)
     b.cbnz_w(0, 'ms_done')
-    _get(b, ID_EXPOSURE_MODE)
-    b.cmp_wi(0, EXPOSURE_A)
-    b.b_cond('ne', 'ms_done')
     _get(b, ID_AUTO_ISO)
     b.cbz_w(0, 'ms_done')
-    _get(b, ID_SWAP_A)
-    _r(b, 0x7100001F, 'cmp w0, #0')
-    _r(b, 0x1A970333, 'csel w19, w25, w23, eq')  # free dial delta: main unless swapped (then sub)
-    b.cbz_w(19, 'ms_done')
+    _get(b, ID_EXPOSURE_MODE)
+    b.cmp_wi(0, EXPOSURE_A)
+    b.b_cond('eq', 'ms_mode')
+    b.cmp_wi(0, EXPOSURE_P)
+    b.b_cond('ne', 'ms_done')
+    b.label('ms_mode')
     _get(b, ID_MIN_TYPE)
     b.mov_wr(21, 0)
     _get(b, ID_MIN_VALUE)
@@ -2985,15 +2971,18 @@ def ai_code(cs, at):
     b.bl(SET_ITEM)
     b.label('ms_manual')
     _r(b, 0x6B1402DF, 'cmp w22, w20')
-    b.b_cond('eq', 'ms_done')
+    b.b_cond('eq', 'ms_used')
     _load_id(b, 0, ID_MIN_VALUE)
     b.mov_wr(1, 22)
     b.bl(SET_ITEM)
+    b.label('ms_used')
+    b.mov_w(22, 1)
     b.label('ms_done')
+    b.mov_wr(0, 22)
     b.ldr_x(22, 31, 0x20)
     b.ldp(20, 21, 0x10)
     b.ldp_post(19, 30, 0x30)
-    b.b(MS_EXIT)
+    b.ret()
     listing = b.listing(cs)
     for index, text in getattr(b, 'expect', {}).items():
         if _norm(listing[index][2]) != _norm(text):
@@ -3002,10 +2991,9 @@ def ai_code(cs, at):
 
 
 def auto_iso(img, cs):
-    """h1: ISO button held with Auto ISO on edits the Auto ISO maximum; A-mode free dial sets the minimum shutter speed."""
+    """h3: ISO held with Auto ISO on: main dial edits the Auto ISO maximum, sub dial (P / A) the minimum shutter speed."""
     require(img.u32(IP_PRESS - BASE) == IP_PRESS_STOCK and img.u32(IP_RELEASE - BASE) == IP_RELEASE_STOCK,
             'stock hold tracker stores differ')
-    require(img.u32(MS_SITE - BASE) == MS_SITE_STOCK, 'stock free-dial easy EC test differs')
     require(img.u32(IP_DIAL - BASE) == IP_DIAL_STOCK, 'stock ISO dial routine entry differs')
     ms = [struct.unpack_from('<i', img.old, MS_TABLE - BASE + 8 * k)[0] for k in range(MS_COUNT)]
     require(ms[0] == 336 and ms[-1] == -120 and ms == sorted(ms, reverse=True) and len(set(ms)) == MS_COUNT,
@@ -3022,11 +3010,8 @@ def auto_iso(img, cs):
             'hold tracker release store -> ip_release (ISO: store the maximum, restore the ISO)',
             expect=struct.pack('<I', IP_RELEASE_STOCK))
     img.put(IP_DIAL - BASE, struct.pack('<I', _b_word(IP_DIAL, code.labels['ip_dial'])),
-            'ISO dial routine entry -> ip_dial (Auto ISO toggled during the hold: saved ISO back first)',
+            'ISO dial routine entry -> ip_dial (ISO + sub dial: Auto ISO minimum shutter speed in P / A)',
             expect=struct.pack('<I', IP_DIAL_STOCK))
-    img.put(MS_SITE - BASE, struct.pack('<I', _b_word(MS_SITE, code.labels['ms_free'])),
-            'A-mode free dial, easy exposure compensation off -> ms_free (Auto ISO minimum shutter speed)',
-            expect=struct.pack('<I', MS_SITE_STOCK))
     return dict(code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
-                sites=[hex(IP_PRESS), hex(IP_RELEASE), hex(IP_DIAL), hex(MS_SITE)], ram=hex(IP_RAM), end=hex(va(AI_AT) + len(code_bytes)))
+                sites=[hex(IP_PRESS), hex(IP_RELEASE), hex(IP_DIAL)], ram=hex(IP_RAM), end=hex(va(AI_AT) + len(code_bytes)))
