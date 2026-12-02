@@ -1426,8 +1426,7 @@ def strings(context):
     fs = context.add('focus-end', [list(FS_ENGLISH) for _ in range(36)])
     cf = context.add('grid-frame', [list(CF_ENGLISH) for _ in range(36)])
     df = context.add('daily-folder', [list(DF_ENGLISH) for _ in range(36)])
-    ll = context.add('lens-log', [list(LL_ENGLISH) for _ in range(36)])
-    return dict(ll_ids=tuple(ll), df_label_id=df[0], cf_title_id=cf[0], cf_row_ids=tuple(cf[1:4]), label_id=ids[0], option_ids=ids[1:1 + N_OPTIONS], fs_set_id=fs[0], fs_clear_id=fs[1],
+    return dict(df_label_id=df[0], cf_title_id=cf[0], cf_row_ids=tuple(cf[1:4]), label_id=ids[0], option_ids=ids[1:1 + N_OPTIONS], fs_set_id=fs[0], fs_clear_id=fs[1],
                 sl_top_id=fs[2], sl_empty_id=fs[3], fs_end_ids=(fs[4], fs[1]), fs_current_id=fs[5])
 
 
@@ -1594,7 +1593,7 @@ def focus_menu(img, ids, blk, at, cs):
             expect_zero=True)
     lens_at = at
     at += len(lens_bytes)
-    sub = end_menu(img, ids, blk, lens, at, extend=lambda rows, ptrs: lens_log(img, ids, cs, rows, ptrs))
+    sub = end_menu(img, ids, blk, lens, at)
     at = int(sub.pop('gui_end'), 16)
     sub['lens_code'] = dict(at=hex(va(lens_at)), bytes=len(lens_bytes),
                             labels={k: hex(v) for k, v in lens.labels.items()},
@@ -1654,7 +1653,7 @@ def menu_rows_photo(img):
     return img.u64(page + 0x10) - BASE
 
 
-def end_menu(img, ids, blk, lens, at, extend=None):
+def end_menu(img, ids, blk, lens, at):
     """Focus end point sub-page in state 0xB5, built on the focus shift page's own layout and page record (full-width
     rows, the "Interrupt after start" guide string emptied): "Set end point" / "Clear end point", OK -> fs_end_ok2,
     then back to the focus shift page."""
@@ -1692,21 +1691,14 @@ def end_menu(img, ids, blk, lens, at, extend=None):
     page = bytearray(img.old[FS_PAGE:FS_PAGE + 0x50])
     struct.pack_into('<3Q', page, 8, va(layout_at), va(rows_at), va(evptr_at))
     struct.pack_into('<H', page, 0x20, n)
-    callbacks = [blk.labels['fs_end_entry'], *pm.NRAW_CALLBACKS[1:]]
-    extra = None
-    if extend:                                 # i0: more rows (outside the GUI area) and another refresh callback
-        extra = extend(rows, [va(act_at)] * n)
-        struct.pack_into('<Q', page, 0x10, extra['rows_va'])
-        struct.pack_into('<Q', page, 0x18, extra['ptr_va'])
-        struct.pack_into('<H', page, 0x20, extra['n'])
-        callbacks[4] = extra['refresh']
     img.put(layout_at, layout, 'focus end point sub-page layout (focus shift layout, title "Focus end point")',
             expect_zero=True)
     img.put(rows_at, rows, 'focus end point sub-page rows (set, clear)', expect_zero=True)
     img.put(act_at, act, 'focus end point sub-page transition table (OK -> action, back)', expect_zero=True)
     img.put(evptr_at, struct.pack(f'<{n}Q', *[va(act_at)] * n), 'focus end point sub-page transition table pointers',
             expect_zero=True)
-    img.put(callbacks_at, struct.pack('<5Q', *callbacks), 'focus end point sub-page callbacks', expect_zero=True)
+    img.put(callbacks_at, struct.pack('<5Q', blk.labels['fs_end_entry'], *pm.NRAW_CALLBACKS[1:]),
+            'focus end point sub-page callbacks', expect_zero=True)
     img.put(page_at, page, 'focus end point sub-page page record (focus shift page record, new rows)', expect_zero=True)
     record = pm.STATE_TABLE + pm.STATE_SIZE * STATE_FS_END
     st = struct.unpack_from('<HHI11Q', img.old, record)
@@ -1718,8 +1710,7 @@ def end_menu(img, ids, blk, lens, at, extend=None):
             expect=struct.pack('<Q', STATE_FS_END_STOCK[0]))
     img.put(record + 0x50, struct.pack('<Q', va(page_at)), 'state 0xB5: page record -> focus end point sub-page',
             expect=struct.pack('<Q', STATE_FS_END_STOCK[1]))
-    return dict(page=hex(va(page_at)), callbacks=hex(va(callbacks_at)), table=hex(va(act_at)), rows=n, gui_end=hex(at),
-                lens_log=extra and extra['detail'])
+    return dict(page=hex(va(page_at)), callbacks=hex(va(callbacks_at)), table=hex(va(act_at)), rows=n, gui_end=hex(at))
 
 
 def slider_layout(img, ids):
@@ -3015,236 +3006,3 @@ def auto_iso(img, cs):
     return dict(code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
                 sites=[hex(IP_PRESS), hex(IP_RELEASE), hex(MS_SITE)], ram=hex(IP_RAM), end=hex(va(AI_AT) + len(code_bytes)))
-
-
-# ---- i0: lens change log (diagnostic, read-only) -----------------------------------------------------------------
-# First step towards "switch the menu bank when a lens is mounted": record lens changes and show them, nothing else.
-# Lens identity = lens parameter 4 (0x4109E130(4)), the lens serial number that the Exif writer 0x4107B704 prints with
-# "%-10u" (values >= 0xFFFFFFFE = no data, shown and logged as 0); lens name = the 64-byte text the same writer copies
-# from RAM 0xA045A56A8 (Exif lens model).  Polled at the entry of the shooting screen's GUI tick 0x40407718 (`str x20,
-# [sp, #-0x20]!`, replayed): a serial different from the last one (or the first poll after power-on) appends an entry
-# {sequence, serial, first 15 characters of the name} to an 8-entry ring in the zero gap (text RW alias, zero at every
-# boot): 0xA10002F20 last serial, +4 sequence, +0xC "polled" flag, +0x10 entries of 24 bytes.
-# Display: the Focus end point sub-page (state 0xB5) gets ten value rows under Set / Clear: "Lens" (current name),
-# "Serial no." (current serial or --) and eight "Lens change" rows, newest first ("#seq serial name").  Its refresh
-# callback (slot 4; the N-RAW one is a bare ret) becomes ll_refresh.  Rows OK: stay.
-LL_AT, LL_LIMIT = 0x899000, 0x89C000          # free text between the pre-capture code and the Auto ISO code
-LL_SITE, LL_SITE_STOCK = 0x40407718, 0xF81E0FF4
-LL_RAM = 0xA10002F20
-LL_NAME = 0xA045A56A8
-LL_PARAM_SERIAL = 4
-LL_ENTRIES = 8
-LL_ITEMS = (0x38D3, 0x38D4, 0x38D5, 0x38D6, 0x38D7, 0x38DA, 0x38DD, 0x38DE, 0x38E1, 0x38E2)   # free (c5 used them)
-LL_SLOT0 = 13                                 # text slots 13..22 (focus pages use 5..9, custom frame 10..12)
-LL_ENGLISH = ('Lens', 'Serial no.', 'Lens change')
-NRAW_REFRESH = 0x4056C960
-
-
-def ll_code(cs, at):
-    b = Block(at)
-    # -- poll at the GUI tick entry
-    b.label('ll_tick')
-    b.stp_pre(0, 1, -0x60)
-    b.stp(2, 3, 0x10)
-    b.stp(4, 5, 0x20)
-    b.stp(6, 7, 0x30)
-    b.stp(8, 30, 0x40)
-    b.stp(19, 20, 0x50)
-    b.mov_w(0, LL_PARAM_SERIAL)
-    b.bl(F_LENS_PARAM)
-    _r(b, 0x3100081F, 'cmn w0, #2')
-    b.b_cond('lo', 'lt_valid')
-    b.mov_w(0, 0)
-    b.label('lt_valid')
-    b.mov_x64(19, LL_RAM)
-    b.ldr_w(8, 19, 0xC)
-    b.cbz_w(8, 'lt_new')
-    b.ldr_w(8, 19)
-    b.cmp_w(8, 0)
-    b.b_cond('eq', 'lt_out')
-    b.label('lt_new')
-    b.mov_w(8, 1)
-    b.str_w(8, 19, 0xC)
-    b.str_w(0, 19)
-    b.ldr_w(9, 19, 4)
-    _r(b, 0x11000529, 'add w9, w9, #1')
-    b.str_w(9, 19, 4)
-    _r(b, 0x5100052A, 'sub w10, w9, #1')
-    _r(b, 0x1200094A, 'and w10, w10, #0x7')
-    _r(b, 0x9100426C, 'add x12, x19, #0x10')
-    _r(b, 0x8B0A118C, 'add x12, x12, x10, lsl #4')
-    _r(b, 0x8B0A0D8C, 'add x12, x12, x10, lsl #3')
-    b.str_w(9, 12)
-    b.str_w(0, 12, 4)
-    b.mov_x64(13, LL_NAME)
-    _r(b, 0x2A1F03EF, 'mov w15, wzr')
-    b.label('lt_copy')
-    _r(b, 0x386F69AE, 'ldrb w14, [x13, x15]')
-    _r(b, 0x8B0F0190, 'add x16, x12, x15')
-    _r(b, 0x3900220E, 'strb w14, [x16, #0x8]')
-    _r(b, 0x110005EF, 'add w15, w15, #1')
-    _r(b, 0x71003DFF, 'cmp w15, #0xf')
-    b.b_cond('lo', 'lt_copy')
-    _r(b, 0x39005D9F, 'strb wzr, [x12, #0x17]')
-    b.label('lt_out')
-    b.ldp(19, 20, 0x50)
-    b.ldp(8, 30, 0x40)
-    b.ldp(6, 7, 0x30)
-    b.ldp(4, 5, 0x20)
-    b.ldp(2, 3, 0x10)
-    b.ldp_post(0, 1, 0x60)
-    _r(b, LL_SITE_STOCK, 'str x20, [sp, #-0x20]!')
-    b.b(LL_SITE + 4)
-    # -- ll_put(x0 = row context, w1 = item, w2 = slot, x3 = text): bind the text to the row's value child
-    b.label('ll_put')
-    b.stp_pre(19, 30, -0x20)
-    b.stp(20, 21, 0x10)
-    b.mov_wr(20, 2)
-    b.mov_x(21, 3)
-    b.mov_w(2, pm.VALUE_CHILD)
-    b.bl(pm.F_CHILD)
-    b.cbz_x(0, 'lp_out')
-    b.mov_x(19, 0)
-    b.mov_x(0, 21)
-    b.mov_wr(1, 20)
-    b.mov_w(2, pm.TEXT_STYLE)
-    b.bl(pm.F_SET_TEXT)
-    b.mov_x(0, 19)
-    b.mov_wr(1, 20)
-    b.bl(pm.F_SET_CONTENT)
-    b.label('lp_out')
-    b.ldp(20, 21, 0x10)
-    b.ldp_post(19, 30, 0x20)
-    b.ret()
-    # -- ll_refresh(x0 = context): stock (bare) refresh, then the ten rows; text buffer at sp+0x20 (0x50 bytes)
-    b.label('ll_refresh')
-    b.stp_pre(19, 30, -0x80)
-    b.stp(20, 21, 0x10)
-    b.mov_x(19, 0)
-    b.bl(NRAW_REFRESH)
-    b.mov_x(20, 0)
-    b.cbz_x(19, 'lr_done')
-    # row 0: current lens name (first 40 characters)
-    b.mov_x64(13, LL_NAME)
-    _r(b, 0x2A1F03EF, 'mov w15, wzr')
-    b.label('lr_copy')
-    _r(b, 0x386F69AE, 'ldrb w14, [x13, x15]')
-    _r(b, 0x8B2F63F0, 'add x16, sp, x15')
-    _r(b, 0x3900820E, 'strb w14, [x16, #0x20]')
-    _r(b, 0x110005EF, 'add w15, w15, #1')
-    _r(b, 0x7100A1FF, 'cmp w15, #0x28')
-    b.b_cond('lo', 'lr_copy')
-    _r(b, 0x390123FF, 'strb wzr, [sp, #0x48]')
-    b.mov_x(0, 19)
-    b.mov_w(1, LL_ITEMS[0])
-    b.mov_w(2, LL_SLOT0)
-    b.add_xi(3, 31, 0x20)
-    b.bl('ll_put')
-    # row 1: current serial
-    b.mov_w(0, LL_PARAM_SERIAL)
-    b.bl(F_LENS_PARAM)
-    b.mov_wr(2, 0)
-    b.adr(1, 'll_dash')
-    _r(b, 0x3100081F, 'cmn w0, #2')
-    b.b_cond('hs', 'lr_serial')
-    b.adr(1, 'll_fmt_u')
-    b.label('lr_serial')
-    b.add_xi(0, 31, 0x20)
-    b.bl(F_SPRINTF)
-    b.mov_x(0, 19)
-    b.mov_w(1, LL_ITEMS[1])
-    b.mov_w(2, LL_SLOT0 + 1)
-    b.add_xi(3, 31, 0x20)
-    b.bl('ll_put')
-    # rows 2..9: log entries, newest first
-    for k in range(LL_ENTRIES):
-        b.mov_x64(21, LL_RAM)
-        b.ldr_w(9, 21, 4)
-        _r(b, 0x390083FF, 'strb wzr, [sp, #0x20]')
-        b.cmp_wi(9, k)
-        b.b_cond('ls', f'lr_put{k}')
-        _r(b, 0x51000000 | (k + 1) << 10 | 9 << 5 | 10, f'sub w10, w9, #{k + 1:#x}' if k + 1 > 9 else f'sub w10, w9, #{k + 1}')
-        _r(b, 0x1200094A, 'and w10, w10, #0x7')
-        _r(b, 0x910042AC, 'add x12, x21, #0x10')
-        _r(b, 0x8B0A118C, 'add x12, x12, x10, lsl #4')
-        _r(b, 0x8B0A0D8C, 'add x12, x12, x10, lsl #3')
-        b.ldr_w(2, 12)
-        b.ldr_w(3, 12, 4)
-        b.add_xi(4, 12, 8)
-        b.adr(1, 'll_fmt_entry')
-        b.add_xi(0, 31, 0x20)
-        b.bl(F_SPRINTF)
-        b.label(f'lr_put{k}')
-        b.mov_x(0, 19)
-        b.mov_w(1, LL_ITEMS[2 + k])
-        b.mov_w(2, LL_SLOT0 + 2 + k)
-        b.add_xi(3, 31, 0x20)
-        b.bl('ll_put')
-    b.label('lr_done')
-    b.mov_x(0, 20)
-    b.ldp(20, 21, 0x10)
-    b.ldp_post(19, 30, 0x80)
-    b.ret()
-    n = len(b.words()) if False else None
-    texts = (('ll_dash', b'--'), ('ll_fmt_u', b'%u'), ('ll_fmt_entry', b'#%u %u %s'))
-    code_words = len(b.items)
-    data_at = at + 4 * code_words
-    data = b''
-    for name, t in texts:
-        b.labels[name] = data_at + len(data)
-        data += t + b'\0'
-        data += b'\0' * (-len(data) % 4)
-    listing = b.listing(cs)
-    for index, text in getattr(b, 'expect', {}).items():
-        if _norm(listing[index][2]) != _norm(text):
-            raise ValueError(f'lens log raw word {index}: {listing[index][2]!r} != {text!r}')
-    return b, b.bytes() + data, listing
-
-
-def lens_log(img, ids, cs, old_rows, old_ptrs):
-    """i0: lens change log (see LL_* above): GUI tick poll, ring buffer, ten value rows on the Focus end point sub-page.
-    Called from end_menu with that page's rows and transition pointers; returns the extended rows / pointers / refresh."""
-    require(img.u32(LL_SITE - BASE) == LL_SITE_STOCK, 'stock shooting screen GUI tick entry differs')
-    require(LL_RAM == BASE + 0x8A2F20 + 0xA0F800000 - 0x40200000, 'lens log state address')
-    require(not any(img.old[0x8A2F20:0x8A2F20 + 0x10 + 24 * LL_ENTRIES]), 'lens log state not in the zero gap')
-    require(0x8A2F20 + 0x10 + 24 * LL_ENTRIES <= 0x8A3000, 'lens log state too large')
-    code, code_bytes, listing = ll_code(cs, va(LL_AT))
-    at = LL_AT + ((len(code_bytes) + 15) & ~15)
-    n_old = len(old_rows) // 44
-    require(n_old == 2 and len(old_ptrs) == 2, 'focus end point sub-page: two rows expected')
-    tail = struct.unpack_from('<11I', old_rows, 0)[7:]
-    labels = [ids['ll_ids'][0], ids['ll_ids'][1]] + [ids['ll_ids'][2]] * LL_ENTRIES
-    rows = old_rows + b''.join(struct.pack('<11I', labels[k], 0xFFFF, 0xFFFF, 0, FS_VALUE_ROW, 0xFFFF, LL_ITEMS[k], *tail)
-                               for k in range(len(LL_ITEMS)))
-    n = n_old + len(LL_ITEMS)
-    # stay table: the stock "Focus position auto reset" row's table with its three OK events -> 0x68C, no action
-    source = struct.unpack_from('<Q', img.old, FS_EVPTR + 8 * FS_ROW_RESET)[0] - BASE
-    count = 0
-    while struct.unpack_from('<Q', img.old, source + 32 * count)[0] != 0x3BB:
-        count += 1
-    count += 1
-    hits = []
-
-    def change(e, a, g, t):
-        if a == F_FS_TOGGLE:
-            hits.append(e)
-            return e, 0, g, 0x68C
-        return e, a, g, t
-    stay = pm.events(img, source, count, change)
-    require(hits == [0x286, 0x28B, 0x2AE], 'unexpected transitions of the stock auto-reset row')
-    rows_at = at; at += len(rows)
-    at = (at + 7) & ~7
-    stay_at = at; at += len(stay)
-    ptr_at = at; at += 8 * n
-    require(at <= LL_LIMIT, 'lens log area too small')
-    img.put(LL_AT, code_bytes, 'code: lens change log (GUI tick poll, ring buffer, sub-page rows)', expect_zero=True)
-    img.put(rows_at, rows, 'focus end point sub-page rows + lens log rows', expect_zero=True)
-    img.put(stay_at, stay, 'lens log rows: transition table (OK stays)', expect_zero=True)
-    img.put(ptr_at, struct.pack(f'<{n}Q', *old_ptrs, *[va(stay_at)] * len(LL_ITEMS)),
-            'focus end point sub-page transition pointers + lens log rows', expect_zero=True)
-    img.put(LL_SITE - BASE, struct.pack('<I', _b_word(LL_SITE, code.labels['ll_tick'])),
-            'shooting screen GUI tick entry -> ll_tick (lens change poll)', expect=struct.pack('<I', LL_SITE_STOCK))
-    detail = dict(code=dict(at=hex(va(LL_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
-                            listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
-                  site=hex(LL_SITE), ram=hex(LL_RAM), rows=n, end=hex(va(at)))
-    return dict(rows_va=va(rows_at), ptr_va=va(ptr_at), n=n, refresh=code.labels['ll_refresh'], detail=detail)

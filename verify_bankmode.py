@@ -142,8 +142,6 @@ def windows(version, tag, n, stock):
         'state 0x1E page record pointer': (DF_PAGE_PTR, 8),
         'Storage folder refresh callback': (DF_CALLBACK, 8),
         'Auto ISO dial code': (AI_AREA[0], AI_AREA[1] - AI_AREA[0]),
-        'lens log code and rows': (LL_AREA[0], LL_AREA[1] - LL_AREA[0]),
-        'shooting screen GUI tick entry': (LL_SITE - BASE, 4),
         'ISO hold press store': (IP_PRESS - BASE, 4),
         'ISO hold release store': (IP_RELEASE - BASE, 4),
         'A-mode free dial easy EC test': (MS_SITE - BASE, 4),
@@ -285,7 +283,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
               {f'daily folder release check {a:#x}' for a in DF_SITES} | \
-              {'Auto ISO dial code', 'lens log code and rows', 'shooting screen GUI tick entry', 'ISO hold press store', 'ISO hold release store', 'A-mode free dial easy EC test'} | set(pc)
+              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'A-mode free dial easy EC test'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -451,15 +449,12 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
     require(BASE + 0x8A1000 <= cb < BASE + 0x8A3000 and BASE + 0x8A1000 <= page < BASE + 0x8A3000, 'state 0xB5 material outside the new material')
     entry = struct.unpack_from('<Q', eg1, cb - BASE)[0]
     require(BASE + 0x8A0000 <= entry < limit and by_addr[entry][0] == 'stp', 'end point sub-page entry')
-    end_cbs = struct.unpack_from('<4Q', eg1, cb - BASE + 8)
-    require(end_cbs[:3] == tuple(pm.NRAW_CALLBACKS[1:4]) and
-            (end_cbs[3] == pm.NRAW_CALLBACKS[4] or BASE + LL_AREA[0] <= end_cbs[3] < BASE + LL_AREA[1]),
-            'end point sub-page: stock option-page callbacks (i0: refresh = lens log, checked in verify_lens_log)')
+    require(struct.unpack_from('<4Q', eg1, cb - BASE + 8) == tuple(pm.NRAW_CALLBACKS[1:]), 'end point sub-page: stock option-page callbacks')
     # the page is the focus shift page's own record and layout with two new rows (title and guide string changed)
     fs_page = 0xA028CF400 - 0xA02808000 + 0x4B13000
     stock_page, new_page = eg0[fs_page:fs_page + 0x50], eg1[page - BASE:page - BASE + 0x50]
     require(new_page[:8] == stock_page[:8] and new_page[0x22:] == stock_page[0x22:] and
-            new_page[0x20:0x22] in (struct.pack('<H', 2), struct.pack('<H', 12)), 'end point sub-page record')
+            new_page[0x20:0x22] == struct.pack('<H', 2), 'end point sub-page record')
     lay, rows_at, evp = struct.unpack_from('<3Q', new_page, 8)
     stock_lay = eg0[0x43DF8D58 - BASE:0x43DF8EF0 - BASE]
     new_lay = eg1[lay - BASE:lay - BASE + len(stock_lay)]
@@ -807,11 +802,10 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
             require(a0 in reach, f'parameter page: {e0:#x} action never reaches stock {a0:#x}')
     df = verify_daily_folder(eg0, eg1, df_lo)
     ai = verify_auto_iso(eg0, eg1)
-    ll = verify_lens_log(eg0, eg1)
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
     return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), stop_budget_us=budget_us if precapture else None, changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
-                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, auto_iso=ai, lens_log=ll, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
+                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, auto_iso=ai, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
 
 
 # h0: ISO button + main dial -> Auto ISO maximum sensitivity while Auto ISO is on (photo)
@@ -902,60 +896,6 @@ def verify_auto_iso(eg0, eg1):
     require(by[ms][0] == 'cbz' and by[ms][1].startswith('w28,') and by[ms + 4] == ('b', hex(MS_SITE + 4)),
             'free dial: easy EC on must take the stock path first')
     return dict(entries={hex(k): hex(v) for k, v in entries.items()}, end=hex(hi), ids=sorted(map(hex, ids)))
-
-
-# i0: lens change log (diagnostic, read-only)
-LL_AREA = (0x899000, 0x89C000)
-LL_SITE, LL_SITE_STOCK = 0x40407718, 0xF81E0FF4           # str x20, [sp, #-0x20]!
-LL_RAM, LL_STATE_OFF, LL_STATE_LEN = 0xA10002F20, 0x8A2F20, 0x10 + 24 * 8
-LL_CALLS = {0x4109E130, 0x4056C960, pm.F_CHILD, pm.F_SET_TEXT, pm.F_SET_CONTENT, 0x4127D850}
-LL_ITEMS = (0x38D3, 0x38D4, 0x38D5, 0x38D6, 0x38D7, 0x38DA, 0x38DD, 0x38DE, 0x38E1, 0x38E2)
-
-
-def verify_lens_log(eg0, eg1):
-    """i0 checks: tick entry branch, code shape (calls, stores, exit), state in the zero gap, sub-page rows / refresh."""
-    require(struct.unpack_from('<I', eg0, LL_SITE - BASE)[0] == LL_SITE_STOCK, 'stock GUI tick entry differs')
-    word = struct.unpack_from('<I', eg1, LL_SITE - BASE)[0]
-    require(word >> 26 == 0b000101, 'GUI tick entry is not a branch')
-    entry = _branch_target(word, LL_SITE)
-    require(entry == BASE + LL_AREA[0], 'GUI tick branch target is not the lens log code start')
-    require(not any(eg0[LL_AREA[0]:LL_AREA[1]]), 'lens log area not free in the stock image')
-    require(not any(eg0[LL_STATE_OFF:LL_STATE_OFF + LL_STATE_LEN]) and not any(eg1[LL_STATE_OFF:LL_STATE_OFF + LL_STATE_LEN])
-            and LL_RAM == BASE + LL_STATE_OFF + 0xA0F800000 - 0x40200000, 'lens log state not in the zero gap')
-    # the sub-page (state 0xB5) points at its rows / pointers in this area and at the refresh in this area
-    rec = pm.STATE_TABLE + pm.STATE_SIZE * 0xB5
-    cb, page = struct.unpack_from('<Q', eg1, rec + 0x28)[0], struct.unpack_from('<Q', eg1, rec + 0x50)[0]
-    rows_va, ptr_va = struct.unpack_from('<2Q', eg1, page - BASE + 0x10)
-    n = struct.unpack_from('<H', eg1, page - BASE + 0x20)[0]
-    refresh = struct.unpack_from('<Q', eg1, cb - BASE + 32)[0]
-    inside = lambda v: BASE + LL_AREA[0] <= v < BASE + LL_AREA[1]
-    require(n == 12 and inside(rows_va) and inside(ptr_va) and inside(refresh), 'sub-page rows / refresh not the lens log ones')
-    items = [struct.unpack_from('<11I', eg1, rows_va - BASE + 44 * k)[6] for k in range(n)]
-    kinds = [struct.unpack_from('<11I', eg1, rows_va - BASE + 44 * k)[4] for k in range(n)]
-    require(tuple(items[2:]) == LL_ITEMS and set(kinds[2:]) == {0x101009}, 'lens log rows')
-    # code: from the entry to the first data (decode until the exit branch of each routine; the text data follows)
-    code_end = min(rows_va, refresh + 0x400) if False else None
-    rows = disasm(eg1[LL_AREA[0]:rows_va - BASE], entry)
-    calls, exit_ok = set(), False
-    for a, m, o in rows:
-        if m in ('udf', '.word') or m.startswith('.'):
-            break
-        require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'lens log code: {m} at {a:#x}')
-        if m.startswith('st') and not re.search(r'\[sp(, #-?0x[0-9a-f]+)?\]!?$', o):
-            require(o in ('w8, [x19, #0xc]', 'w0, [x19]', 'w9, [x19, #0x4]', 'w9, [x12]', 'w0, [x12, #0x4]',
-                          'w14, [x16, #0x8]', 'wzr, [x12, #0x17]', 'w14, [x16, #0x20]'), f'lens log code: store {o} at {a:#x}')
-        if m == 'bl':
-            tgt = int(o.split()[-1], 16)
-            if not inside(tgt):
-                require(tgt in LL_CALLS, f'lens log code: call at {a:#x} to {tgt:#x}')
-                calls.add(tgt)
-        if m == 'b' and not inside(int(o.split()[-1], 16)):
-            require(int(o.split()[-1], 16) == LL_SITE + 4, f'lens log code: branch at {a:#x}')
-            prev = [r for r in rows if r[0] == a - 4][0]
-            require(prev[1:] == ('str', 'x20, [sp, #-0x20]!'), 'lens log: stock tick instruction not replayed')
-            exit_ok = True
-    require(exit_ok and calls == LL_CALLS, f'lens log code calls {sorted(map(hex, calls))}')
-    return dict(entry=hex(entry), page=hex(page), rows=n, refresh=hex(refresh))
 
 
 def verify_daily_folder(eg0, eg1, df_lo):
