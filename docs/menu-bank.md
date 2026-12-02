@@ -85,20 +85,6 @@ Notes
 
 Firmware sites (all in 3.11 addresses): page step 0x405EB7F8, OK handler 0x405EBB14 / 0x405EBB28 / 0x405EBB34, Interval row text 0x405F5008..0x405F5024 (sub-second form only with hours and minutes at 0), start check 0x40FB2220, shot timing 0x40FBDEFC and 0x40FBDF5C, time to next shot 0x40FCAD3C (guard code after the Custom frame code in the GUI area). The harness `tests/interval_harness` runs the changed routines from the built image under QEMU with stubs for what they call (25 checks); run against the official image it detects the stock behaviour, including the endless loop.
 
-## Lens change log (i0, diagnostic)
-
-First step towards switching the menu bank automatically when a lens is mounted: this build only **records and shows** lens changes; it switches nothing.
-
-- **Where:** Photo shooting menu › Focus shift shooting › Focus end point › (under Set / Clear): "Lens" (current lens name), "Serial no." (current lens serial number, or -- without lens data) and eight "Lens change" rows, newest first, each "#sequence serial name" (name cut to 15 characters).
-- **How:** the lens serial number is lens parameter 4 (`0x4109E130(4)`, the value the Exif writer `0x4107B704` prints with `%-10u` as the lens serial number); the name is the Exif lens-model text at RAM `0xA045A56A8`. Every time the shooting screen's GUI tick runs (entry `0x40407718`, its first instruction `str x20, [sp, #-0x20]!` replayed), the serial is compared with the last one; a different value (or the first poll after power-on) appends an entry. No lens data is logged as serial 0.
-- **Storage:** an 8-entry ring in the zero gap (text RW alias `0xA10002F20`: last serial, sequence, polled flag, entries of 24 bytes); zero at every power-on, so the log covers the current session only.
-- **Code** at `0x409F9000` (free text between the pre-capture code and the Auto ISO code), with the sub-page's extended rows and transition pointers; the sub-page's refresh callback (state 0xB5, slot 4) is the new `ll_refresh`; row items `0x38D3…` (free), text slots 13…22.
-- **Checks:** verifier (tick branch, code calls / stores / exit, state in the zero gap, sub-page rows and refresh); emulator (no lens there): boot poll logged #1 serial 0, two forced changes logged #2 / #3, page shows Lens / Serial no. 0 / #3 0, #2 0, #1 0, cursor and OK normal. **Not tested on a camera**; the lens name and a real serial can only be seen there.
-
-Camera test asked: power on with a lens, open the page (expect #1 with that lens's serial and name), go back to shooting, change lenses a few times (and once with no lens), reopen: one entry per change, newest first, serial constant for a given lens.
-
-Build: as h1 with `--tag i0`; expected `Z_8_0420.bin` SHA-256 `b2efe4921b0e62a6a88a29a7223f14daf074d52bafa7f3aac42829b433f92508`.
-
 ## Auto ISO dials (h1)
 
 For A mode with Auto ISO (aperture chosen, shutter speed as a lower limit, ISO limited from above). Both changes apply only to photo mode **with Auto ISO on**; with Auto ISO off everything works as stock.
