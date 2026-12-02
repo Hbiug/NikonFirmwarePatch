@@ -144,6 +144,7 @@ def windows(version, tag, n, stock):
         'Auto ISO dial code': (AI_AREA[0], AI_AREA[1] - AI_AREA[0]),
         'ISO hold press store': (IP_PRESS - BASE, 4),
         'ISO hold release store': (IP_RELEASE - BASE, 4),
+        'ISO dial routine entry': (IP_DIAL - BASE, 4),
         'A-mode free dial easy EC test': (MS_SITE - BASE, 4),
     }
     for k in range(64):
@@ -283,7 +284,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
               {f'daily folder release check {a:#x}' for a in DF_SITES} | \
-              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'A-mode free dial easy EC test'} | set(pc)
+              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'ISO dial routine entry', 'A-mode free dial easy EC test'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -813,6 +814,7 @@ AI_AREA = (0x89C000, 0x8A0000)
 IP_PRESS, IP_PRESS_STOCK = 0x40D4CD14, 0xB90003BA        # str w26, [x29]  (hold tracker: held function id)
 IP_RELEASE, IP_RELEASE_STOCK = 0x40D4CDE0, 0xB90003BF    # str wzr, [x29]
 IP_RAM = 0xA10002F10
+IP_DIAL, IP_DIAL_STOCK = 0x40D4654C, 0xD101C3FF          # sub sp, sp, #0x70
 IP_INDEX = 0xA0321EFC4
 IP_TABLE_FN, IP_SET_ITEMS = 0x40D4E26C, 0x40D52770
 AI_IDS = {0x218C, 0x700060A, 0x60017D7, 0x7000201, 0x300060B, 0x4004402, 0x2123, 0x2001A46, 0x200060E, 0x2000610}
@@ -830,10 +832,10 @@ def _branch_target(word, at):
 
 def verify_auto_iso(eg0, eg1):
     """h1 checks, independent of the builder: the three entry branches, code shape, calls, item ids, stores, exits."""
-    for site, stock in ((IP_PRESS, IP_PRESS_STOCK), (IP_RELEASE, IP_RELEASE_STOCK), (MS_SITE, MS_SITE_STOCK)):
+    for site, stock in ((IP_PRESS, IP_PRESS_STOCK), (IP_RELEASE, IP_RELEASE_STOCK), (IP_DIAL, IP_DIAL_STOCK), (MS_SITE, MS_SITE_STOCK)):
         require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock, f'stock instruction at {site:#x} differs')
     entries = {}
-    for site in (IP_PRESS, IP_RELEASE, MS_SITE):
+    for site in (IP_PRESS, IP_RELEASE, IP_DIAL, MS_SITE):
         word = struct.unpack_from('<I', eg1, site - BASE)[0]
         require(word >> 26 == 0b000101, f'{site:#x} is not a branch')
         entries[site] = _branch_target(word, site)
@@ -851,7 +853,10 @@ def verify_auto_iso(eg0, eg1):
     by = {a: (m, o) for a, m, o in rows}
     # the stock stores are replayed: first instruction of the press code, last but one of the release code
     require(by[entries[IP_PRESS]] == ('str', 'w26, [x29]'), 'press: stock store not replayed first')
-    exits = {IP_PRESS + 4, IP_RELEASE + 4, MS_SITE + 4, MS_EXIT}
+    exits = {IP_PRESS + 4, IP_RELEASE + 4, IP_DIAL + 4, MS_SITE + 4, MS_EXIT}
+    dial_tail = [a for a, m, o in rows if m == 'b' and o == hex(IP_DIAL + 4)]
+    require(len(dial_tail) == 1 and by[dial_tail[0] - 4] == ('sub', 'sp, sp, #0x70'), 'ISO dial routine: stock first instruction not replayed')
+    require(by[entries[IP_DIAL]][0] == 'cbz' and by[entries[IP_DIAL]][1].startswith('w1,'), 'ISO dial routine: only a sub delta is handled')
     rel_tail = [a for a, m, o in rows if m == 'b' and o == hex(IP_RELEASE + 4)]
     require(len(rel_tail) == 1 and by[rel_tail[0] - 4] == ('str', 'wzr, [x29]'), 'release: stock store not replayed')
     consts, calls, ids, sets, cur, w0 = set(), set(), set(), [], None, None
@@ -859,7 +864,7 @@ def verify_auto_iso(eg0, eg1):
         require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'auto ISO code: {m} at {a:#x}')
         if m.startswith('st') and not re.search(r'\[sp(, #-?0x[0-9a-f]+)?\]!?$', o):
             require(o in ('w26, [x29]', 'wzr, [x29]', 'w20, [x19, #0x4]', 'w8, [x19]', 'wzr, [x19]', 'w21, [x8]',
-                          'w12, [x13, w2, uxtw #2]', 'w11, [x13, w2, uxtw #2]'), f'auto ISO code: store {o} at {a:#x}')
+                          'w12, [x13, w2, uxtw #2]', 'w11, [x13, w2, uxtw #2]', 'wzr, [x8]'), f'auto ISO code: store {o} at {a:#x}')
         if m in ('b', 'bl') or m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
             tgt = int(o.split()[-1], 16)
             if m == 'bl' and not (lo <= tgt < hi):

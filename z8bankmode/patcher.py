@@ -2731,6 +2731,11 @@ AI_AT, AI_LIMIT = 0x89C000, 0x8A0000          # free text after the pre-capture 
 IP_PRESS, IP_PRESS_STOCK = 0x40D4CD14, 0xB90003BA          # str w26, [x29]
 IP_RELEASE, IP_RELEASE_STOCK = 0x40D4CDE0, 0xB90003BF      # str wzr, [x29]
 IP_HOLD_ISO = 5
+# h2: switching Auto ISO off during the hold (ISO + sub dial) shows the saved ISO setting again at once: the ISO dial
+# routine 0x40D4654C(main delta, sub delta, flag) toggles Auto ISO on a sub delta; its first instruction (`sub sp, sp,
+# #0x70`) becomes a branch to ip_dial, which, on a sub delta with a swap recorded, restores the saved ISO (table index
+# included) and clears the swap before the stock routine runs (the maximum is not changed).
+IP_DIAL, IP_DIAL_STOCK = 0x40D4654C, 0xD101C3FF
 IP_INDEX = 0xA0321EFC4
 IP_TABLE_FN = 0x40D4E26C
 IP_SET_ITEMS = 0x40D52770
@@ -2804,6 +2809,21 @@ def ai_code(cs, at):
     _ip_load(b)
     _r(b, IP_RELEASE_STOCK, 'str wzr, [x29]')
     b.b(IP_RELEASE + 4)
+    # -- ISO dial routine entry: a sub delta (Auto ISO toggle) with a swap recorded restores the saved ISO first
+    b.label('ip_dial')
+    b.cbz_w(1, 'ip_dial_stock')
+    _ip_save(b)
+    b.mov_x64(8, IP_RAM)
+    b.ldr_w(9, 8)
+    b.cbz_w(9, 'ip_dial_out')
+    b.str_w(31, 8)
+    b.ldr_w(0, 8, 4)
+    b.bl('ip_set_iso')
+    b.label('ip_dial_out')
+    _ip_load(b)
+    b.label('ip_dial_stock')
+    _r(b, IP_DIAL_STOCK, 'sub sp, sp, #0x70')
+    b.b(IP_DIAL + 4)
     # -- ip_swap: photo, Auto ISO on, not the recall-editing case -> save ISO, ISO = maximum, flag
     b.label('ip_swap')
     b.stp_pre(19, 30, -0x20)
@@ -2986,6 +3006,7 @@ def auto_iso(img, cs):
     require(img.u32(IP_PRESS - BASE) == IP_PRESS_STOCK and img.u32(IP_RELEASE - BASE) == IP_RELEASE_STOCK,
             'stock hold tracker stores differ')
     require(img.u32(MS_SITE - BASE) == MS_SITE_STOCK, 'stock free-dial easy EC test differs')
+    require(img.u32(IP_DIAL - BASE) == IP_DIAL_STOCK, 'stock ISO dial routine entry differs')
     ms = [struct.unpack_from('<i', img.old, MS_TABLE - BASE + 8 * k)[0] for k in range(MS_COUNT)]
     require(ms[0] == 336 and ms[-1] == -120 and ms == sorted(ms, reverse=True) and len(set(ms)) == MS_COUNT,
             'stock minimum shutter speed table differs')
@@ -3000,9 +3021,12 @@ def auto_iso(img, cs):
     img.put(IP_RELEASE - BASE, struct.pack('<I', _b_word(IP_RELEASE, code.labels['ip_release'])),
             'hold tracker release store -> ip_release (ISO: store the maximum, restore the ISO)',
             expect=struct.pack('<I', IP_RELEASE_STOCK))
+    img.put(IP_DIAL - BASE, struct.pack('<I', _b_word(IP_DIAL, code.labels['ip_dial'])),
+            'ISO dial routine entry -> ip_dial (Auto ISO toggled during the hold: saved ISO back first)',
+            expect=struct.pack('<I', IP_DIAL_STOCK))
     img.put(MS_SITE - BASE, struct.pack('<I', _b_word(MS_SITE, code.labels['ms_free'])),
             'A-mode free dial, easy exposure compensation off -> ms_free (Auto ISO minimum shutter speed)',
             expect=struct.pack('<I', MS_SITE_STOCK))
     return dict(code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
-                sites=[hex(IP_PRESS), hex(IP_RELEASE), hex(MS_SITE)], ram=hex(IP_RAM), end=hex(va(AI_AT) + len(code_bytes)))
+                sites=[hex(IP_PRESS), hex(IP_RELEASE), hex(IP_DIAL), hex(MS_SITE)], ram=hex(IP_RAM), end=hex(va(AI_AT) + len(code_bytes)))

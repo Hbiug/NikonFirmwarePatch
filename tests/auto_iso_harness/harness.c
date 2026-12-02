@@ -2,7 +2,8 @@
  * minimum shutter speed).
  *
  * run.py loads the patch's code (0x409FC000..0x40A00000) and the stock minimum-shutter table (0x42B28508) from the
- * built EG image at their real addresses, and passes the entry points read from the image: PRESS_ENTRY / RELEASE_ENTRY
+ * built EG image at their real addresses, and passes the entry points read from the image: DIAL_ENTRY = target of the
+ * branch at 0x40D4654C (ISO dial routine, h2), PRESS_ENTRY / RELEASE_ENTRY
  * = targets of the branches at 0x40D4CD14 / 0x40D4CDE0 (input task hold tracker: str w26 / wzr, [x29]) and MS_ENTRY =
  * target of the branch at 0x40D2F094 (A-mode free dial, easy exposure compensation test).  Stubs at the real
  * addresses: GetDS 0x41012C84 and set-item 0x410D61D0 over a small item table, the ISO table builder 0x40D4E26C
@@ -83,8 +84,14 @@ __asm__(".section .s_get,\"ax\"\n    b c_get\n"
         ".section .s_tab,\"ax\"\n    b c_table\n.text\n");
 
 /* ---- stock continuations: record registers ------------------------------------------------------------------- */
-u64 seen[40]; u32 reached;      /* 2 easy EC path, 3 dispatcher exit, 4 press continuation, 5 release continuation */
-__asm__(".section .s_ec,\"ax\"\n    mov w11, #2\n    b record\n"
+u64 seen[40]; u32 reached;      /* 1 ISO dial routine rest, 2 easy EC path, 3 dispatcher exit, 4 press, 5 release */
+u64 dial_seen[4];
+__asm__(".section .s_dial,\"ax\"\n"
+        "    adrp x9, dial_seen\n    add x9, x9, :lo12:dial_seen\n"
+        "    stp x0, x1, [x9]\n    str x2, [x9, #16]\n    mov x10, sp\n    str x10, [x9, #24]\n"
+        "    adrp x9, reached\n    mov w10, #1\n    str w10, [x9, :lo12:reached]\n"
+        "    add sp, sp, #0x70\n    ret\n"
+        ".section .s_ec,\"ax\"\n    mov w11, #2\n    b record\n"
         ".section .s_exit,\"ax\"\n    mov w11, #3\n    b record\n"
         ".section .s_press,\"ax\"\n    mov w11, #4\n    b record_all\n"
         ".section .s_rel,\"ax\"\n    mov w11, #5\n    b record_all\n"
@@ -117,6 +124,15 @@ __asm__(".text\n.global hold_call\nhold_call:\n"
         "    blr x9\n"
         "    ldp x19, x26, [sp, #0x10]\n    ldp x29, x30, [sp], #0x30\n    ret\n");
 static volatile u32 held;
+typedef void (*dial_fn)(s32 main, s32 sub, u32 flag);
+static u64 dial_sp;
+static int dial(s32 main, s32 sub, u32 flag) {
+    sets = 0; multi = 0; reached = 0;
+    __asm__ volatile("mov %0, sp" : "=r"(dial_sp));
+    ((dial_fn)DIAL_ENTRY)(main, sub, flag);
+    return reached == 1 && (u32)dial_seen[0] == (u32)main && (u32)dial_seen[1] == (u32)sub && dial_seen[2] == flag &&
+           dial_seen[3] == dial_sp - 0x70;
+}
 static int regs_ok(void) {   /* x9 holds the entry address on the way in, so it is not compared */
     static const u64 want[] = {0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108};
     for (int i = 0; i < 9; i++) if (seen[16 + i] != want[i]) return 0;
@@ -191,6 +207,17 @@ int main_(void) {
     check(press(5) && val[MAX] == 320 && val[ISO] == 320 && SWAP_ISO == 144 && SWAP_FLAG == 1,
           "missed release, next press: maximum stored and ISO restored first, then swapped again");
     check(release(5) && val[ISO] == 144 && val[MAX] == 320, "then a normal release");
+    /* ---- h2: Auto ISO toggled during the hold ---- */
+    reset(); check(press(5) && val[ISO] == 312, "press (ISO 200 saved, maximum shown)");
+    check(dial(0, 1, 1) && SWAP_FLAG == 0 && multi == 1 && val[ISO] == 144 && ISO_INDEX == (u32)table_index_of(144) &&
+          sets == 0 && val[MAX] == 312, "sub dial during the hold: saved ISO back at once, swap cleared, maximum unchanged, stock runs");
+    val[AUTO] = 0;                               /* the stock routine switched Auto ISO off */
+    check(release(5) && multi == 0 && sets == 0 && val[ISO] == 144, "release afterwards: nothing more");
+    reset(); check(press(5), "press"); val[ISO] = 320;
+    check(dial(1, 0, 1) && SWAP_FLAG == 1 && multi == 0 && val[ISO] == 320, "main dial during the hold: untouched (stock steps the shown value)");
+    check(release(5) && val[MAX] == 320 && val[ISO] == 144, "release: maximum stored as before");
+    reset(); check(dial(0, -1, 0) && multi == 0 && sets == 0, "sub dial without a swap: stock only");
+    reset(); check(dial(0, 0, 1) && multi == 0, "no delta: stock only");
     check(unknown_get == 0, "no other item read");
     /* ---- free dial in A ---- */
     reset();

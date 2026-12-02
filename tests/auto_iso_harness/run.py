@@ -18,7 +18,7 @@ from z8prores.package import Package
 
 BASE = 0x40160000
 SLICES = [(0x409FC000, 0x40A00000), (0x42B28000, 0x42B29000)]
-PRESS_SITE, RELEASE_SITE, MS_SITE = 0x40D4CD14, 0x40D4CDE0, 0x40D2F094
+PRESS_SITE, RELEASE_SITE, MS_SITE, DIAL_SITE = 0x40D4CD14, 0x40D4CDE0, 0x40D2F094, 0x40D4654C
 
 
 def target(eg, site):
@@ -36,14 +36,14 @@ def main():
     ap.add_argument('--qemu', default=shutil.which('qemu-system-aarch64') or 'qemu-system-aarch64')
     a = ap.parse_args()
     eg = Package(a.package.read_bytes()).eg
-    pr, rl, ms = target(eg, PRESS_SITE), target(eg, RELEASE_SITE), target(eg, MS_SITE)
+    pr, rl, ms, dl = target(eg, PRESS_SITE), target(eg, RELEASE_SITE), target(eg, MS_SITE), target(eg, DIAL_SITE)
     print(f'ISO hold press {pr:#x}, release {rl:#x}, free dial {ms:#x}')
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         run = lambda *c: subprocess.run(c, check=True)
         run('clang', '--target=aarch64-none-elf', '-O1', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
             '-mgeneral-regs-only', '-mstrict-align', '-fno-pic', '-fno-asynchronous-unwind-tables',
-            f'-DPRESS_ENTRY={pr:#x}UL', f'-DRELEASE_ENTRY={rl:#x}UL', f'-DMS_ENTRY={ms:#x}UL', '-c', str(HERE / 'harness.c'), '-o', str(d / 'h.o'))
+            f'-DDIAL_ENTRY={dl:#x}UL', f'-DPRESS_ENTRY={pr:#x}UL', f'-DRELEASE_ENTRY={rl:#x}UL', f'-DMS_ENTRY={ms:#x}UL', '-c', str(HERE / 'harness.c'), '-o', str(d / 'h.o'))
         run('ld.lld', '-T', str(HERE / 'link.ld'), '-o', str(d / 'h.elf'), str(d / 'h.o'))
         loaders = []
         for lo, hi in SLICES:
