@@ -18,7 +18,7 @@ from z8prores.package import Package
 
 BASE = 0x40160000
 SLICES = [(0x409FC000, 0x40A00000), (0x42B28000, 0x42B29000)]
-PRESS_SITE, RELEASE_SITE, MS_SITE, DIAL_SITE = 0x40D4CD14, 0x40D4CDE0, 0x40D2F094, 0x40D4654C
+PRESS_SITE, RELEASE_SITE, DIAL_SITE = 0x40D4CD14, 0x40D4CDE0, 0x40D4654C
 
 
 def target(eg, site):
@@ -36,7 +36,7 @@ def main():
     ap.add_argument('--qemu', default=shutil.which('qemu-system-aarch64') or 'qemu-system-aarch64')
     a = ap.parse_args()
     eg = Package(a.package.read_bytes()).eg
-    pr, rl, ms, dl = target(eg, PRESS_SITE), target(eg, RELEASE_SITE), target(eg, MS_SITE), target(eg, DIAL_SITE)
+    pr, rl, dl = target(eg, PRESS_SITE), target(eg, RELEASE_SITE), target(eg, DIAL_SITE)
     print(f'ISO hold press {pr:#x}, release {rl:#x}, ISO dial {dl:#x}')
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)

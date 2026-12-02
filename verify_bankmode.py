@@ -283,7 +283,7 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
               {f'daily folder release check {a:#x}' for a in DF_SITES} | \
-              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'ISO dial routine entry'} | set(pc)
+              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'ISO dial routine entry', 'A-mode free dial easy EC test'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -816,10 +816,10 @@ IP_RAM = 0xA10002F10
 IP_DIAL, IP_DIAL_STOCK = 0x40D4654C, 0xD101C3FF          # sub sp, sp, #0x70
 IP_INDEX = 0xA0321EFC4
 IP_TABLE_FN, IP_SET_ITEMS = 0x40D4E26C, 0x40D52770
-AI_IDS = {0x218C, 0x700060A, 0x60017D7, 0x7000201, 0x300060B, 0x2123, 0x200060E, 0x2000610}
-AI_SET_IDS = [0x300060B, 0x200060E, 0x2000610]
-MS_SITE, MS_SITE_STOCK = 0x40D2F094, 0x3400453C   # h0..h2 free-dial site: must be stock again (h3)
-MS_TABLE, MS_COUNT = 0x42B28508, 60
+AI_IDS = {0x218C, 0x700060A, 0x60017D7, 0x7000201, 0x300060B}
+AI_SET_IDS = [0x300060B]
+# h4: the h0..h3 minimum shutter speed hooks are gone; the old free-dial site must be stock.
+MS_SITE, MS_SITE_STOCK = 0x40D2F094, 0x3400453C   # cbz w28, 0x40d2f938
 SET_ITEM_API = 0x410D61D0
 GET_DS = 0x41012C84
 
@@ -830,10 +830,10 @@ def _branch_target(word, at):
 
 
 def verify_auto_iso(eg0, eg1):
-    """h1 checks, independent of the builder: the three entry branches, code shape, calls, item ids, stores, exits."""
-    require(eg1[MS_SITE - BASE:MS_SITE - BASE + 4] == eg0[MS_SITE - BASE:MS_SITE - BASE + 4], 'free-dial easy EC test must be stock (h3)')
-    for site, stock in ((IP_PRESS, IP_PRESS_STOCK), (IP_RELEASE, IP_RELEASE_STOCK), (IP_DIAL, IP_DIAL_STOCK)):
+    """h4 checks, independent of the builder: the three entry branches (h1 swap + h2 restore), code shape, calls, item ids, stores, exits."""
+    for site, stock in ((IP_PRESS, IP_PRESS_STOCK), (IP_RELEASE, IP_RELEASE_STOCK), (IP_DIAL, IP_DIAL_STOCK), (MS_SITE, MS_SITE_STOCK)):
         require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock, f'stock instruction at {site:#x} differs')
+    require(struct.unpack_from('<I', eg1, MS_SITE - BASE)[0] == MS_SITE_STOCK, 'old free-dial site not stock')
     entries = {}
     for site in (IP_PRESS, IP_RELEASE, IP_DIAL):
         word = struct.unpack_from('<I', eg1, site - BASE)[0]
@@ -894,9 +894,7 @@ def verify_auto_iso(eg0, eg1):
     require(calls == {GET_DS, SET_ITEM_API, IP_TABLE_FN, IP_SET_ITEMS}, f'auto ISO code calls {sorted(map(hex, calls))}')
     require(ids == AI_IDS, f'auto ISO code item ids {sorted(map(hex, ids))}')
     require(sets == AI_SET_IDS, f'auto ISO code set items {[hex(x) for x in sets]}')
-    require({IP_RAM, IP_INDEX, MS_TABLE} <= consts, 'auto ISO code: state / index / table addresses')
-    v = [struct.unpack_from('<i', eg1, MS_TABLE - BASE + 8 * k)[0] for k in range(MS_COUNT)]
-    require(v[0] == 336 and v[-1] == -120 and v == sorted(v, reverse=True), 'minimum shutter speed table')
+    require({IP_RAM, IP_INDEX} <= consts, 'auto ISO code: state / index addresses')
     return dict(entries={hex(k): hex(v) for k, v in entries.items()}, end=hex(hi), ids=sorted(map(hex, ids)))
 
 

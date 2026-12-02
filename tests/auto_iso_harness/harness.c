@@ -1,5 +1,4 @@
-/* Instruction-level test of the h3 Auto ISO code (ISO held: main dial edits the Auto ISO maximum through the ISO
- * display, sub dial sets the minimum shutter speed in P / A).
+/* Instruction-level test of the Auto ISO code (h4: ISO hold edits the Auto ISO maximum; h2 restore on Auto ISO off).
  *
  * run.py loads the patch's code (0x409FC000..0x40A00000) and the stock minimum-shutter table (0x42B28508) from the
  * built EG image at their real addresses, and passes the entry points read from the image: DIAL_ENTRY = target of the
@@ -7,7 +6,7 @@
  * = targets of the branches at 0x40D4CD14 / 0x40D4CDE0 (input task hold tracker: str w26 / wzr, [x29]).  Stubs at the real
  * addresses: GetDS 0x41012C84 and set-item 0x410D61D0 over a small item table, the ISO table builder 0x40D4E26C
  * (a fake 1/3 EV table with typed Hi entries and one disabled entry), the multi-item set 0x40D52770, and the stock
- * continuations 0x40D46550 / 0x40D4CD18 / 0x40D4CDE4, which record the registers they were reached with.
+ * continuations 0x40D4CD18 / 0x40D4CDE4 / 0x40D2F098 / 0x40D2F938, which record the registers they were reached with.
  * The RAM words the code reads or writes (swap state 0xA10002F10, ISO index 0xA0321EFC4, GUI state 0xA0281E02C,
  * recall flag 0xA0321EF84) are plain guest RAM here.  With --stock the entries are the stock instructions' own
  * addresses, which are not loaded, and the checks must fail.
@@ -42,8 +41,9 @@ static void check(int ok, const char *name) {
 #define RECALL_FLAG RAM8(0xA0321EF84UL)
 
 /* ---- item table ----------------------------------------------------------------------------------------------- */
-enum { MOVIE, AUTO, MAX, MODE, MTYPE, MVAL, ISO, ISOTYPE, RECALL, NITEMS };
-static const u32 ids[NITEMS] = {0x218C, 0x700060A, 0x300060B, 0x2123, 0x200060E, 0x2000610, 0x7000201, 0x7000200, 0x60017D7};
+enum { MOVIE, AUTO, MAX, BUSY, MODE, SWAP, MTYPE, MVAL, ISO, ISOTYPE, RECALL, NITEMS };
+static const u32 ids[NITEMS] = {0x218C, 0x700060A, 0x300060B, 0x4004402, 0x2123, 0x2001A46, 0x200060E, 0x2000610,
+                                0x7000201, 0x7000200, 0x60017D7};
 static s32 val[NITEMS];
 static u32 sets, set_id[4]; static s32 set_val[4]; static u32 unknown_get, multi, multi_n, multi_id[4]; static s32 multi_val[4];
 __attribute__((noinline, used)) s32 c_get(u32 id) {
@@ -128,8 +128,8 @@ static int dial(s32 main, s32 sub, u32 flag) {
     sets = 0; multi = 0; reached = 0;
     __asm__ volatile("mov %0, sp" : "=r"(dial_sp));
     ((dial_fn)DIAL_ENTRY)(main, sub, flag);
-    (void)sub;   /* the sub delta the stock routine gets is checked by each test (0 when used) */
-    return reached == 1 && (u32)dial_seen[0] == (u32)main && dial_seen[2] == flag && dial_seen[3] == dial_sp - 0x70;
+    return reached == 1 && (u32)dial_seen[0] == (u32)main && (u32)dial_seen[1] == (u32)sub && dial_seen[2] == flag &&
+           dial_seen[3] == dial_sp - 0x70;
 }
 static int regs_ok(void) {   /* x9 holds the entry address on the way in, so it is not compared */
     static const u64 want[] = {0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108};
@@ -143,14 +143,13 @@ static int release(u32 id) { sets = 0; multi = 0; reached = 0; held = id; hold_c
                              return reached == 5 && held == 0 && regs_ok(); }
 
 static void reset(void) {
-    val[MOVIE] = 0; val[AUTO] = 1; val[MAX] = 312; val[MODE] = 0x1F;
+    val[MOVIE] = 0; val[AUTO] = 1; val[MAX] = 312; val[BUSY] = 0; val[MODE] = 0x1F; val[SWAP] = 0;
     val[MTYPE] = 0; val[MVAL] = 120; val[ISO] = 144; val[ISOTYPE] = 0; val[RECALL] = 0;
     sets = 0; reached = 0; unknown_get = 0; multi = 0;
     SWAP_FLAG = 0; SWAP_ISO = 0; ISO_INDEX = 0xEEEE; GUI_STATE = 0; RECALL_FLAG = 0;
     for (int i = 0; i < 40; i++) seen[i] = 0xDEAD;
     make_table();
 }
-
 int main_(void) {
     /* ---- ISO hold: edit the Auto ISO maximum through the ISO setting ---- */
     reset();
@@ -184,27 +183,17 @@ int main_(void) {
     check(press(5) && val[MAX] == 320 && val[ISO] == 320 && SWAP_ISO == 144 && SWAP_FLAG == 1,
           "missed release, next press: maximum stored and ISO restored first, then swapped again");
     check(release(5) && val[ISO] == 144 && val[MAX] == 320, "then a normal release");
-    /* ---- h3: ISO + sub dial = minimum shutter speed (Auto ISO on, P / A) ---- */
-    reset();
-    check(dial(0, 1, 1) && (u32)dial_seen[1] == 0 && sets == 2 && set_id[0] == 0x200060E && set_val[0] == 1 &&
-          set_id[1] == 0x2000610 && set_val[1] == 128 && val[AUTO] == 1,
-          "A, Auto ISO on: sub +1 -> manual, 1/30 (120) -> 128; stock gets sub 0 (no Auto ISO toggle)");
-    check(dial(0, 2, 1) && sets == 1 && val[MVAL] == 144, "already manual: only the value (+2 -> 144)");
-    check(dial(0, -1, 1) && val[MVAL] == 136, "-1: one step slower");
-    check(dial(1, -1, 1) && (u32)dial_seen[0] == 1 && (u32)dial_seen[1] == 0 && val[MVAL] == 128, "main + sub together: main passed on, sub used");
-    val[MVAL] = 336; check(dial(0, 1, 1) && sets == 0 && val[MVAL] == 336 && (u32)dial_seen[1] == 0, "fastest (336): clamped, still consumed");
-    val[MVAL] = -112; check(dial(0, -1, 1) && val[MVAL] == -120 && dial(0, -1, 1) && sets == 0, "down to 30 s (-120), then clamped");
-    val[MVAL] = 292; check(dial(0, 1, 1) && val[MVAL] == 296, "value between steps: next step faster");
-    val[MVAL] = 320; check(dial(0, -1, 1) && val[MVAL] == 312 && dial(0, 1, 1) && val[MVAL] == 320, "1/3 steps around 320");
-    reset(); val[MODE] = 0x1D; check(dial(0, 1, 1) && val[MVAL] == 128 && (u32)dial_seen[1] == 0, "P mode: also");
-    reset(); val[MODE] = 0x1E; check(dial(0, 1, 1) && sets == 0 && (u32)dial_seen[1] == 1, "S mode: stock (sub passed on)");
-    reset(); val[MODE] = 0x20; check(dial(0, 1, 1) && sets == 0 && (u32)dial_seen[1] == 1, "M mode: stock");
-    reset(); val[AUTO] = 0; check(dial(0, 1, 1) && sets == 0 && (u32)dial_seen[1] == 1, "Auto ISO off: stock (the toggle switches it on)");
-    reset(); val[MOVIE] = 1; check(dial(0, 1, 1) && sets == 0 && (u32)dial_seen[1] == 1, "movie: stock");
-    reset(); check(dial(0, 0, 1) && sets == 0 && multi == 0, "no sub delta: stock only");
-    reset(); check(press(5) && val[ISO] == 312, "press (maximum shown)");
-    check(dial(0, 1, 1) && SWAP_FLAG == 1 && val[MVAL] == 128 && val[ISO] == 312 && multi == 0, "sub dial during the hold: minimum shutter, swap kept");
-    val[ISO] = 320; check(release(5) && val[MAX] == 320 && val[ISO] == 144, "release: maximum stored, ISO restored");
+    /* ---- h2: Auto ISO toggled during the hold ---- */
+    reset(); check(press(5) && val[ISO] == 312, "press (ISO 200 saved, maximum shown)");
+    check(dial(0, 1, 1) && SWAP_FLAG == 0 && multi == 1 && val[ISO] == 144 && ISO_INDEX == (u32)table_index_of(144) &&
+          sets == 0 && val[MAX] == 312, "sub dial during the hold: saved ISO back at once, swap cleared, maximum unchanged, stock runs");
+    val[AUTO] = 0;                               /* the stock routine switched Auto ISO off */
+    check(release(5) && multi == 0 && sets == 0 && val[ISO] == 144, "release afterwards: nothing more");
+    reset(); check(press(5), "press"); val[ISO] = 320;
+    check(dial(1, 0, 1) && SWAP_FLAG == 1 && multi == 0 && val[ISO] == 320, "main dial during the hold: untouched (stock steps the shown value)");
+    check(release(5) && val[MAX] == 320 && val[ISO] == 144, "release: maximum stored as before");
+    reset(); check(dial(0, -1, 0) && multi == 0 && sets == 0, "sub dial without a swap: stock only");
+    reset(); check(dial(0, 0, 1) && multi == 0, "no delta: stock only");
     check(unknown_get == 0, "no other item read");
     puts_(failures ? "SOME CHECKS FAILED\n" : "ALL CHECKS PASSED\n");
     halt(failures ? 1 : 0);
