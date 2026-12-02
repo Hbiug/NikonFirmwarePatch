@@ -2760,6 +2760,19 @@ EXPOSURE_P, EXPOSURE_A = 0x1D, 0x1F
 ID_MIN_TYPE = 0x200060E
 ID_MIN_VALUE = 0x2000610
 MS_TABLE, MS_COUNT = 0x42B28508, 60
+# overlay-test (emulator test only, not for the main branch): while the ISO hold swap is active (ISO held, photo, Auto
+# ISO on) in P / A with a manual minimum shutter speed, the live-view shutter field shows the minimum shutter speed.
+# The GUI shooting-state builder 0x404249A0 copies the shutter display index (0..84, table 0x42AF9F00 / strings
+# 0x42AFA1A8: 0 Time, 1 Bulb, 2..28 seconds, 29..84 fractions) from the settings mirror into the state block
+# 0xA032CFC50 + 0xC and clamps it at 0x40424D28 (`ldr w8, [x22, #0xc]`); that instruction becomes a branch to ov_state,
+# which stores the minimum's display index there instead (the stock state compare then redraws the field through the
+# stock drawer 0x40417334 -> 0x4041F2A8 -> text item 0x4041F150).  The drawer's colour choice: 0x4041F46C
+# (`ldr w20, [x20, #0xc]`) -> ov_color, which sets the text colour w19 = OV_COLOR when the overlay is active.
+OV_STATE_SITE, OV_STATE_STOCK = 0x40424D28, 0xB9400EC8
+OV_COLOR_SITE, OV_COLOR_STOCK = 0x4041F46C, 0xB9400E94
+OV_COLOR = 0x3C
+OV_DISP_TABLE, OV_DISP_STRINGS, OV_DISP_COUNT = 0x42AF9F00, 0x42AFA1A8, 85
+OV_MAP_AT = 0x89FF00                          # 60-byte map (payload offset, end of the auto ISO area)
 
 
 def _ip_save(b):
@@ -2983,11 +2996,89 @@ def ai_code(cs, at):
     b.ldp(20, 21, 0x10)
     b.ldp_post(19, 30, 0x30)
     b.ret()
+    # ---- overlay-test: minimum shutter speed in the live-view shutter field while ISO is held
+    b.label('ov_index')                        # w0 = display index of the minimum shutter speed, or -1
+    b.stp_pre(19, 30, -0x20)
+    b.mov_x64(8, IP_RAM)
+    b.ldr_w(9, 8)
+    b.cbz_w(9, 'ov_none')
+    _get(b, ID_EXPOSURE_MODE)
+    b.cmp_wi(0, EXPOSURE_A)
+    b.b_cond('eq', 'ov_mode')
+    b.cmp_wi(0, EXPOSURE_P)
+    b.b_cond('ne', 'ov_none')
+    b.label('ov_mode')
+    _get(b, ID_MIN_TYPE)
+    b.cbz_w(0, 'ov_none')
+    _get(b, ID_MIN_VALUE)
+    b.mov_wr(19, 0)
+    b.mov_x64(9, MS_TABLE)
+    _r(b, 0x2A1F03EA, 'mov w10, wzr')
+    b.label('ov_find')
+    _r(b, 0x8B2A4D2B, 'add x11, x9, w10, uxtw #3')
+    _r(b, 0xB940016C, 'ldr w12, [x11]')
+    _r(b, 0x6B13019F, 'cmp w12, w19')
+    b.b_cond('le', 'ov_found')
+    _r(b, 0x1100054A, 'add w10, w10, #1')
+    _r(b, 0x7100F15F, 'cmp w10, #0x3c')
+    b.b_cond('lo', 'ov_find')
+    _r(b, 0x5280076A, 'mov w10, #0x3b')
+    b.label('ov_found')
+    b.mov_x64(11, BASE + OV_MAP_AT)
+    b.ldrb_idx(0, 11, 10)
+    b.b('ov_out')
+    b.label('ov_none')
+    _r(b, 0x12800000, 'mov w0, #-1')
+    b.label('ov_out')
+    b.ldp_post(19, 30, 0x20)
+    b.ret()
+    b.label('ov_state')
+    _ip_save(b)
+    b.bl('ov_index')
+    _tbnz(b, 0, 31, 'ov_state_out')
+    _r(b, 0xB9000EC0, 'str w0, [x22, #0xc]')
+    b.label('ov_state_out')
+    _ip_load(b)
+    _r(b, OV_STATE_STOCK, 'ldr w8, [x22, #0xc]')
+    b.b(OV_STATE_SITE + 4)
+    b.label('ov_color')
+    _ip_save(b)
+    b.bl('ov_index')
+    _tbnz(b, 0, 31, 'ov_color_out')
+    b.mov_w(19, OV_COLOR)
+    b.label('ov_color_out')
+    _ip_load(b)
+    _r(b, OV_COLOR_STOCK, 'ldr w20, [x20, #0xc]')
+    b.b(OV_COLOR_SITE + 4)
     listing = b.listing(cs)
     for index, text in getattr(b, 'expect', {}).items():
         if _norm(listing[index][2]) != _norm(text):
             raise ValueError(f'auto ISO code raw word {index}: {listing[index][2]!r} != {text!r}')
     return b, b.bytes(), listing
+
+
+OV_MAP = []
+
+
+def ov_map(img):
+    """Minimum shutter table index (60) -> live-view shutter display index (nearest third-stop value)."""
+    import math
+    def cstr(a):
+        o = a - BASE
+        return img.old[o:img.old.index(b'\0', o)].decode()
+    disp = []
+    for k in range(OV_DISP_COUNT):
+        t = cstr(struct.unpack_from('<Q', img.old, OV_DISP_STRINGS - BASE + 8 * k)[0])
+        if k < 2:
+            continue
+        sec = float(t[:-1]) if t.endswith('"') else 1.0 / float(t)
+        disp.append((k, math.log2(sec)))
+    out = []
+    for k in range(MS_COUNT):
+        code = struct.unpack_from('<i', img.old, MS_TABLE - BASE + 8 * k)[0]
+        l = -code / 24.0
+        out.append(min(disp, key=lambda d: abs(d[1] - l))[0])
+    return out
 
 
 def auto_iso(img, cs):
@@ -3000,8 +3091,12 @@ def auto_iso(img, cs):
             'stock minimum shutter speed table differs')
     require(IP_RAM == BASE + 0x8A2F10 + 0xA0F800000 - 0x40200000, 'swap state address')
     require(not any(img.old[0x8A2F10:0x8A2F18]), 'swap state not in the zero gap')
+    OV_MAP[:] = ov_map(img)
+    require(img.u32(OV_STATE_SITE - BASE) == OV_STATE_STOCK and img.u32(OV_COLOR_SITE - BASE) == OV_COLOR_STOCK,
+            'overlay sites differ')
     code, code_bytes, listing = ai_code(cs, va(AI_AT))
-    require(AI_AT + len(code_bytes) <= AI_LIMIT, 'auto ISO code area too small')
+    require(AI_AT + len(code_bytes) <= OV_MAP_AT, 'auto ISO code area too small')
+    img.put(OV_MAP_AT, bytes(OV_MAP), 'overlay-test: minimum shutter -> display index map', expect_zero=True)
     img.put(AI_AT, code_bytes, 'code: Auto ISO dials (ISO hold edits the maximum; free dial -> minimum shutter speed)',
             expect_zero=True)
     img.put(IP_PRESS - BASE, struct.pack('<I', _b_word(IP_PRESS, code.labels['ip_press'])),
@@ -3012,6 +3107,10 @@ def auto_iso(img, cs):
     img.put(IP_DIAL - BASE, struct.pack('<I', _b_word(IP_DIAL, code.labels['ip_dial'])),
             'ISO dial routine entry -> ip_dial (ISO + sub dial: Auto ISO minimum shutter speed in P / A)',
             expect=struct.pack('<I', IP_DIAL_STOCK))
-    return dict(code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
+    img.put(OV_STATE_SITE - BASE, struct.pack('<I', _b_word(OV_STATE_SITE, code.labels['ov_state'])),
+            'overlay-test: shooting-state builder shutter index -> ov_state', expect=struct.pack('<I', OV_STATE_STOCK))
+    img.put(OV_COLOR_SITE - BASE, struct.pack('<I', _b_word(OV_COLOR_SITE, code.labels['ov_color'])),
+            'overlay-test: shutter field colour -> ov_color', expect=struct.pack('<I', OV_COLOR_STOCK))
+    return dict(ov_map=OV_MAP, code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
                 sites=[hex(IP_PRESS), hex(IP_RELEASE), hex(IP_DIAL)], ram=hex(IP_RAM), end=hex(va(AI_AT) + len(code_bytes)))
