@@ -1,11 +1,11 @@
-"""Instruction-level test of the h1 Auto ISO code, under QEMU (virt, AArch64).
+"""Instruction-level test of the h5 Auto ISO code, under QEMU (virt, AArch64).
 
   python3 tests/auto_iso_harness/run.py BUILT_Z_8_0420.bin [--stock] [--qemu PATH]
 
-Loads the patch's code (0x409FC000..0x40A00000) and the stock minimum shutter speed table from the EG image of the
-given package at their real addresses (the stock routines and continuations it reaches are stubs, see harness.c /
-link.ld).  The entry points are read from the image itself: the targets of the branches at 0x40D4CD14, 0x40D4CDE0
-and 0x40D4654C.  With
+Loads the patch's code and maps (0x409FC000..0x40A00000) and the stock data it reads (shutter display strings,
+minimum shutter table, maximum sensitivity tables) from the EG image of the given package at their real addresses
+(the stock routines and continuations it reaches are stubs, see harness.c / link.ld).  The entry points are read from
+the image itself: the targets of the branches at 0x40D4654C, 0x40424D28, 0x4041F46C and 0x40424D54.  With
 --stock the official image is used: the sites hold their stock instructions, so the entries are the sites themselves,
 which are not loaded, and the checks must fail (the harness's own negative control).
 """
@@ -17,8 +17,8 @@ sys.path.insert(0, str(HERE.parents[1]))
 from z8prores.package import Package
 
 BASE = 0x40160000
-SLICES = [(0x409FC000, 0x40A00000), (0x42B28000, 0x42B29000)]
-PRESS_SITE, RELEASE_SITE, DIAL_SITE = 0x40D4CD14, 0x40D4CDE0, 0x40D4654C
+SLICES = [(0x409FC000, 0x40A00000), (0x42AF0000, 0x42B30000), (0x439F7000, 0x439F8000), (0x43A19000, 0x43A1A000)]
+SITES = dict(DIAL_ENTRY=0x40D4654C, STATE_ENTRY=0x40424D28, COLOR_ENTRY=0x4041F46C, ISO_ENTRY=0x40424D54)
 
 
 def target(eg, site):
@@ -36,14 +36,14 @@ def main():
     ap.add_argument('--qemu', default=shutil.which('qemu-system-aarch64') or 'qemu-system-aarch64')
     a = ap.parse_args()
     eg = Package(a.package.read_bytes()).eg
-    pr, rl, dl = target(eg, PRESS_SITE), target(eg, RELEASE_SITE), target(eg, DIAL_SITE)
-    print(f'ISO hold press {pr:#x}, release {rl:#x}, ISO dial {dl:#x}')
+    ent = {k: target(eg, v) for k, v in SITES.items()}
+    print(' '.join(f'{k} {v:#x}' for k, v in ent.items()))
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         run = lambda *c: subprocess.run(c, check=True)
         run('clang', '--target=aarch64-none-elf', '-O1', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
             '-mgeneral-regs-only', '-mstrict-align', '-fno-pic', '-fno-asynchronous-unwind-tables',
-            f'-DDIAL_ENTRY={dl:#x}UL', f'-DPRESS_ENTRY={pr:#x}UL', f'-DRELEASE_ENTRY={rl:#x}UL', '-c', str(HERE / 'harness.c'), '-o', str(d / 'h.o'))
+            *[f'-D{k}={v:#x}UL' for k, v in ent.items()], '-c', str(HERE / 'harness.c'), '-o', str(d / 'h.o'))
         run('ld.lld', '-T', str(HERE / 'link.ld'), '-o', str(d / 'h.elf'), str(d / 'h.o'))
         loaders = []
         for lo, hi in SLICES:

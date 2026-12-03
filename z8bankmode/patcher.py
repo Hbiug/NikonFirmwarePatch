@@ -2710,31 +2710,21 @@ def daily_folder(img, ids, cs, code_at, rec_at):
                 end=hex(va(at)))
 
 
-# ---- h0 / h1: Auto ISO dials ------------------------------------------------------------------------------------
-# h1: ISO button held with Auto ISO on (photo) edits the Auto ISO MAXIMUM through the stock ISO display: on the press the
-# ISO setting is replaced by the maximum, the stock ISO + main dial behaviour then changes it (the box shows it as for
-# any ISO change), and on the release the value reached becomes the maximum (clamped to ISO 100 .. Hi 2.0) and the ISO
-# setting returns to what it was before the press.  (h0 stepped the maximum directly, invisible on screen.)
-# Input task "hold" tracker 0x40D4CA68: the held function id lives at 0xA0321EE08 (ISO = 5; written by
-# `str w26, [x29]` at 0x40D4CD14 on the press, cleared by `str wzr, [x29]` at 0x40D4CDE0 on the release; x29 =
-# 0xA0321EE08 there).  Both stores become branches to the new code, which does the stock store as well.
-# The ISO dial routine 0x40D4654C keeps the current ISO table index at 0xA0321EFC4 (photo) and steps it through the
-# table returned by 0x40D4E26C(&count) (16-byte entries {type or 0x7FFFFFFF, value, .., enabled byte at +0xC}); it
-# commits IsoSenseType 0x7000200 (when the entry has a type) and IsoSense 0x7000201 together through 0x40D52770(ids,
-# values, n).  The new code sets the ISO the same way (first enabled entry >= the wanted value) and updates the index.
-# Not swapped: movie (0x218C), Auto ISO off, and the "Recall shooting functions" editing case where the stock routine
-# writes 0x60017DD instead of IsoSense (0x60017D7 bit 4 with GUI state [0xA0281DFCC + 0x60] == 0x27, or bit 4 with
-# byte 0xA0321EF84 set).  A release that turns out to have Auto ISO off keeps the ISO as it is (the user switched Auto
-# ISO off with the sub dial during the hold).  A press while a swap is still recorded (release missed) restores first.
-# Swap state in the zero gap (text RW alias, zero at every boot): flag 0xA10002F10, saved ISO value 0xA10002F14.
+# ---- Auto ISO dials (h5) -----------------------------------------------------------------------------------------
+# h5: with the ISO button (or any button assigned the ISO function) held and Auto ISO on (photo), the main dial edits
+# the Auto ISO MAXIMUM directly and the sub dial (P / A) the MINIMUM SHUTTER SPEED; while ISO is held the live-view ISO
+# field shows the maximum and the shutter field the minimum (yellow), see the h5 display notes below.  History: h0
+# stepped the maximum directly (invisible); h1..h4 swapped the ISO setting with the maximum during the hold (press /
+# release hooks on the input task's hold tracker 0x40D4CA68, stock again in h5); h3 put the minimum on ISO + sub.
+# Held function id: 0xA0321EE08 (ISO = 5), written by `str w26, [x29]` at 0x40D4CD14 on the press and cleared by
+# `str wzr, [x29]` at 0x40D4CDE0 on the release; h5 only reads it.  Recall-editing case (left to the stock routine):
+# 0x60017D7 bit 4 with GUI state [0xA0281DFCC + 0x60] == 0x27, or bit 4 with byte 0xA0321EF84 set.
 AI_AT, AI_LIMIT = 0x89C000, 0x8A0000          # free text after the pre-capture cave's code (copied, executable)
 IP_PRESS, IP_PRESS_STOCK = 0x40D4CD14, 0xB90003BA          # str w26, [x29]
 IP_RELEASE, IP_RELEASE_STOCK = 0x40D4CDE0, 0xB90003BF      # str wzr, [x29]
 IP_HOLD_ISO = 5
-# h2: switching Auto ISO off during the hold (ISO + sub dial) shows the saved ISO setting again at once: the ISO dial
-# routine 0x40D4654C(main delta, sub delta, flag) toggles Auto ISO on a sub delta; its first instruction (`sub sp, sp,
-# #0x70`) becomes a branch to ip_dial, which, on a sub delta with a swap recorded, restores the saved ISO (table index
-# included) and clears the swap before the stock routine runs (the maximum is not changed).
+# ISO dial routine 0x40D4654C(main delta, sub delta, flag): its first instruction (`sub sp, sp, #0x70`) becomes a branch
+# to ip_dial (main -> mx_dial, sub -> ms_dial; a used delta is removed from the stock call).
 IP_DIAL, IP_DIAL_STOCK = 0x40D4654C, 0xD101C3FF
 IP_INDEX = 0xA0321EFC4
 IP_TABLE_FN = 0x40D4E26C
@@ -2748,8 +2738,41 @@ ID_AUTO_MAX = 0x300060B
 ID_ISO_TYPE, ID_ISO = 0x7000200, 0x7000201
 ID_RECALL = 0x60017D7
 MAX_LO, MAX_HI = 120, 360
-# h4: the minimum shutter speed hooks of h0..h3 (A-mode free dial, then ISO + sub dial) are removed; the setting is
-# not shown anywhere while it changes.  Free dial and ISO + sub dial are stock again (the sub dial toggles Auto ISO).
+# h3: ISO button + SUB dial sets "Auto ISO sensitivity control > Minimum shutter speed" when Auto ISO is on, in P and A
+# (photo).  (h0..h2 used the A-mode free dial with Easy exposure compensation off; removed, the free dial is stock.)
+# ip_dial (ISO dial routine entry 0x40D4654C, see above): a sub delta with photo, Auto ISO on and exposure mode P / A
+# (0x2123 == 0x1D / 0x1F) steps the minimum shutter speed and is then removed from the stock call (no Auto ISO toggle);
+# otherwise (Auto ISO off: the stock toggle switches it on; S / M; movie) the stock routine gets it unchanged.  Step: the
+# type item 0x200060E becomes manual (1; 0 = Auto) and the value 0x2000610 (shutter code, 24 per EV, 0 = 1 s, 120 =
+# 1/30 s) moves through the 60-entry table the menu uses (0x42B28508, fastest first: 1/32000 .. 30 s), clamped at both
+# ends; a positive delta (the routine's own sign) is one step faster.
+ID_EXPOSURE_MODE = 0x2123
+EXPOSURE_P, EXPOSURE_A = 0x1D, 0x1F
+ID_MIN_TYPE = 0x200060E
+ID_MIN_VALUE = 0x2000610
+MS_TABLE, MS_COUNT = 0x42B28508, 60
+# h5 display (o2 test build, camera-tested): while ISO is held (photo, Auto ISO on) in P / A with a manual minimum
+# shutter speed, the live-view shutter field (rear monitor and viewfinder) shows the minimum shutter speed.
+# The GUI shooting-state builder 0x404249A0 copies the shutter display index (0..84, table 0x42AF9F00 / strings
+# 0x42AFA1A8: 0 Time, 1 Bulb, 2..28 seconds, 29..84 fractions) from the settings mirror into the state block
+# 0xA032CFC50 + 0xC and clamps it at 0x40424D28 (`ldr w8, [x22, #0xc]`); that instruction becomes a branch to ov_state,
+# which stores the minimum's display index there instead (the stock state compare then redraws the field through the
+# stock drawer 0x40417334 -> 0x4041F2A8 -> text item 0x4041F150).  The drawer's colour choice: 0x4041F46C
+# (`ldr w20, [x20, #0xc]`) -> ov_color, which sets the text colour w19 = OV_COLOR when the overlay is active.
+OV_STATE_SITE, OV_STATE_STOCK = 0x40424D28, 0xB9400EC8
+OV_COLOR_SITE, OV_COLOR_STOCK = 0x4041F46C, 0xB9400E94
+OV_COLOR = 0x3C
+OV_DISP_TABLE, OV_DISP_STRINGS, OV_DISP_COUNT = 0x42AF9F00, 0x42AFA1A8, 85
+OV_MAP_AT = 0x89FF00                          # 60-byte map (payload offset, end of the auto ISO area)
+# h5 (= o2): no swap.  ISO + main dial steps the maximum directly (h0's stepping, mx_dial); the ISO field shows the maximum while
+# the held function is ISO (0xA0321EE08 == 5): the builder clamps the ISO display keys at 0x40424D54 (`ldrb w8, [x22,
+# #0x41]`, +0x41 actual ISO, +0x1AC the boxed value); ov_iso stores the maximum's key in both (key: 0x42B04D6C, 6 = ISO
+# 100, +2 per 1/3 EV .. 54 = 25600, 105..112 = Hi 0.3..Hi 2.0; drawer 0x40417D30 -> string 0x404A50E8).
+IP_HELD = 0xA0321EE08
+ID_ISO_STEP = 0x60017F4
+AI_TABLES = ((0, 0x43A19770, 29), (1, 0x43A196D0, 20), (None, 0x43A19858, 11))
+OV_ISO_SITE, OV_ISO_STOCK = 0x40424D54, 0x394106C8
+OV_ISO_MAP_AT = 0x89FF40                      # 61-byte map: (maximum - 120) / 4 -> ISO display key
 
 
 def _ip_save(b):
@@ -2769,153 +2792,246 @@ def _ip_load(b):
 
 def ai_code(cs, at):
     b = Block(at)
-    # -- press: stock store, then (held function ISO) restore a missed swap, swap in the maximum
-    b.label('ip_press')
-    _r(b, IP_PRESS_STOCK, 'str w26, [x29]')
-    _ip_save(b)
-    b.cmp_wi(26, IP_HOLD_ISO)
-    b.b_cond('ne', 'ip_press_out')
-    b.bl('ip_restore')
-    b.bl('ip_swap')
-    b.label('ip_press_out')
-    _ip_load(b)
-    b.b(IP_PRESS + 4)
-    # -- release: (held function was ISO) restore, then the stock store
-    b.label('ip_release')
-    _ip_save(b)
-    b.ldr_w(8, 29)
-    b.cmp_wi(8, IP_HOLD_ISO)
-    b.b_cond('ne', 'ip_release_out')
-    b.bl('ip_restore')
-    b.label('ip_release_out')
-    _ip_load(b)
-    _r(b, IP_RELEASE_STOCK, 'str wzr, [x29]')
-    b.b(IP_RELEASE + 4)
-    # -- ISO dial routine entry: a sub delta (Auto ISO toggle) with a swap recorded restores the saved ISO first
+    # -- h5: ISO dial routine entry: main delta -> Auto ISO maximum, sub delta -> minimum shutter speed (both removed
+    #    from the stock call when used)
     b.label('ip_dial')
-    b.cbz_w(1, 'ip_dial_stock')
+    _r(b, 0x2A010008, 'orr w8, w0, w1')
+    b.cbz_w(8, 'ip_dial_stock')
     _ip_save(b)
-    b.mov_x64(8, IP_RAM)
-    b.ldr_w(9, 8)
-    b.cbz_w(9, 'ip_dial_out')
-    b.str_w(31, 8)
-    b.ldr_w(0, 8, 4)
-    b.bl('ip_set_iso')
+    b.cbz_w(0, 'ip_dial_sub')
+    b.bl('mx_dial')
+    b.cbz_w(0, 'ip_dial_sub')
+    b.str_x(31, 31, 0)                         # main delta used: the stock routine gets 0 (saved x0)
+    b.label('ip_dial_sub')
+    b.ldr_w(0, 31, 8)
+    b.cbz_w(0, 'ip_dial_out')
+    b.bl('ms_dial')
+    b.cbz_w(0, 'ip_dial_out')
+    b.str_x(31, 31, 8)                         # sub delta used (saved x1)
     b.label('ip_dial_out')
     _ip_load(b)
     b.label('ip_dial_stock')
     _r(b, IP_DIAL_STOCK, 'sub sp, sp, #0x70')
     b.b(IP_DIAL + 4)
-    # -- ip_swap: photo, Auto ISO on, not the recall-editing case -> save ISO, ISO = maximum, flag
-    b.label('ip_swap')
-    b.stp_pre(19, 30, -0x20)
+    # -- mx_dial(w0 = main delta) -> w0 = 1 when used: photo, Auto ISO on, not recall editing -> step the maximum
+    #    through the menu's table for the current ISO step (h0), clamped
+    b.label('mx_dial')
+    b.stp_pre(19, 30, -0x30)
     b.stp(20, 21, 0x10)
+    b.stp(22, 23, 0x20)
+    b.mov_wr(19, 0)
+    b.mov_w(20, 0)                             # result
     _get(b, ID_MOVIE_FLAG)
-    b.cbnz_w(0, 'ip_swap_out')
+    b.cbnz_w(0, 'mx_done')
     _get(b, ID_AUTO_ISO)
-    b.cbz_w(0, 'ip_swap_out')
+    b.cbz_w(0, 'mx_done')
     _get(b, ID_RECALL)
-    b.tbz_w(0, 4, 'ip_not_recall')
+    b.tbz_w(0, 4, 'mx_not_recall')
     b.mov_x64(8, IP_GUI_STATE)
     b.ldr_w(8, 8)
     b.cmp_wi(8, 0x27)
-    b.b_cond('eq', 'ip_swap_out')
+    b.b_cond('eq', 'mx_done')
     b.mov_x64(8, IP_RECALL_FLAG)
     b.ldrb_w(8, 8)
-    b.cbnz_w(8, 'ip_swap_out')
-    b.label('ip_not_recall')
-    _get(b, ID_ISO)
-    b.mov_wr(20, 0)
+    b.cbnz_w(8, 'mx_done')
+    b.label('mx_not_recall')
+    _get(b, ID_ISO_STEP)
+    b.mov_x64(22, AI_TABLES[2][1])
+    b.mov_w(23, AI_TABLES[2][2])
+    b.cmp_wi(0, 1)
+    b.b_cond('ne', 'mx_not_half')
+    b.mov_x64(22, AI_TABLES[1][1])
+    b.mov_w(23, AI_TABLES[1][2])
+    b.label('mx_not_half')
+    b.cbnz_w(0, 'mx_table')
+    b.mov_x64(22, AI_TABLES[0][1])
+    b.mov_w(23, AI_TABLES[0][2])
+    b.label('mx_table')
     _get(b, ID_AUTO_MAX)
-    b.bl('ip_set_iso')
-    b.mov_x64(19, IP_RAM)
-    b.str_w(20, 19, 4)
-    b.mov_w(8, 1)
-    b.str_w(8, 19)
-    b.label('ip_swap_out')
-    b.ldp(20, 21, 0x10)
-    b.ldp_post(19, 30, 0x20)
-    b.ret()
-    # -- ip_restore: flag set -> clear; Auto ISO still on -> maximum = ISO (clamped), ISO = saved value
-    b.label('ip_restore')
-    b.stp_pre(19, 30, -0x20)
-    b.stp(20, 21, 0x10)
-    b.mov_x64(19, IP_RAM)
-    b.ldr_w(8, 19)
-    b.cbz_w(8, 'ip_restore_out')
-    b.str_w(31, 19)
-    _get(b, ID_AUTO_ISO)
-    b.cbz_w(0, 'ip_restore_out')
-    _get(b, ID_ISO)
-    b.cmp_wi(0, MAX_LO)
-    b.b_cond('ge', 'ip_not_low')
-    b.mov_w(0, MAX_LO)
-    b.label('ip_not_low')
-    b.cmp_wi(0, MAX_HI)
-    b.b_cond('le', 'ip_not_high')
-    b.mov_w(0, MAX_HI)
-    b.label('ip_not_high')
-    b.mov_wr(1, 0)
+    _r(b, 0x2A1F03E9, 'mov w9, wzr')
+    b.label('mx_find')                         # first entry >= current (last entry if none)
+    _r(b, 0x8B294ECB, 'add x11, x22, w9, uxtw #3')
+    _r(b, 0xB940016A, 'ldr w10, [x11]')
+    _r(b, 0x6B00015F, 'cmp w10, w0')
+    b.b_cond('hs', 'mx_found')
+    _r(b, 0x11000529, 'add w9, w9, #1')
+    _r(b, 0x6B17013F, 'cmp w9, w23')
+    b.b_cond('lo', 'mx_find')
+    _r(b, 0x510006E9, 'sub w9, w23, #1')
+    b.label('mx_found')
+    _r(b, 0x0B130129, 'add w9, w9, w19')       # + main delta (signed)
+    _r(b, 0x7100013F, 'cmp w9, #0')
+    _r(b, 0x1A89B3E9, 'csel w9, wzr, w9, lt')
+    _r(b, 0x510006EA, 'sub w10, w23, #1')
+    _r(b, 0x6B0A013F, 'cmp w9, w10')
+    _r(b, 0x1A89C149, 'csel w9, w10, w9, gt')
+    _r(b, 0x8B294ECB, 'add x11, x22, w9, uxtw #3')
+    _r(b, 0xB9400161, 'ldr w1, [x11]')
+    b.mov_w(20, 1)
+    _r(b, 0x6B00003F, 'cmp w1, w0')
+    b.b_cond('eq', 'mx_done')
     _load_id(b, 0, ID_AUTO_MAX)
     b.bl(SET_ITEM)
-    b.ldr_w(0, 19, 4)
-    b.bl('ip_set_iso')
-    b.label('ip_restore_out')
+    b.label('mx_done')
+    b.mov_wr(0, 20)
+    b.ldp(22, 23, 0x20)
     b.ldp(20, 21, 0x10)
+    b.ldp_post(19, 30, 0x30)
+    b.ret()
+    # -- ov_held -> w0 = 1: held function ISO, photo, Auto ISO on
+    b.label('ov_held')
+    b.str_x_pre(30, 31, -0x10) if hasattr(b, 'str_x_pre') else b.stp_pre(29, 30, -0x10)
+    b.mov_x64(8, IP_HELD)
+    b.ldr_w(8, 8)
+    b.cmp_wi(8, IP_HOLD_ISO)
+    b.b_cond('ne', 'ov_held_no')
+    _get(b, ID_MOVIE_FLAG)
+    b.cbnz_w(0, 'ov_held_no')
+    _get(b, ID_AUTO_ISO)
+    b.cbz_w(0, 'ov_held_no')
+    b.mov_w(0, 1)
+    b.b('ov_held_out')
+    b.label('ov_held_no')
+    b.mov_w(0, 0)
+    b.label('ov_held_out')
+    b.ldp_post(29, 30, 0x10)
+    b.ret()
+    # -- ov_iso (builder 0x40424D54): ISO field shows the Auto ISO maximum while ISO is held
+    b.label('ov_iso')
+    _ip_save(b)
+    b.bl('ov_held')
+    b.cbz_w(0, 'ov_iso_out')
+    _get(b, ID_AUTO_MAX)
+    b.cmp_wi(0, MAX_LO)
+    b.b_cond('ge', 'ov_iso_lo')
+    b.mov_w(0, MAX_LO)
+    b.label('ov_iso_lo')
+    b.cmp_wi(0, MAX_HI)
+    b.b_cond('le', 'ov_iso_hi')
+    b.mov_w(0, MAX_HI)
+    b.label('ov_iso_hi')
+    _r(b, 0x5101E000, 'sub w0, w0, #0x78')
+    _r(b, 0x53027C00, 'lsr w0, w0, #2')
+    b.mov_x64(11, BASE + OV_ISO_MAP_AT)
+    b.ldrb_idx(0, 11, 0)
+    _r(b, 0x390106C0, 'strb w0, [x22, #0x41]')
+    _r(b, 0x3906B2C0, 'strb w0, [x22, #0x1ac]')
+    b.label('ov_iso_out')
+    _ip_load(b)
+    _r(b, OV_ISO_STOCK, 'ldrb w8, [x22, #0x41]')
+    b.b(OV_ISO_SITE + 4)
+    # -- ms_dial(w0 = sub delta) -> w0 = 1 when used: photo, Auto ISO on, P / A -> step the minimum shutter speed
+    b.label('ms_dial')
+    b.stp_pre(19, 30, -0x30)
+    b.stp(20, 21, 0x10)
+    b.str_x(22, 31, 0x20)
+    b.mov_wr(19, 0)
+    b.mov_w(22, 0)                             # result
+    _get(b, ID_MOVIE_FLAG)
+    b.cbnz_w(0, 'ms_done')
+    _get(b, ID_AUTO_ISO)
+    b.cbz_w(0, 'ms_done')
+    _get(b, ID_EXPOSURE_MODE)
+    b.cmp_wi(0, EXPOSURE_A)
+    b.b_cond('eq', 'ms_mode')
+    b.cmp_wi(0, EXPOSURE_P)
+    b.b_cond('ne', 'ms_done')
+    b.label('ms_mode')
+    _get(b, ID_MIN_TYPE)
+    b.mov_wr(21, 0)
+    _get(b, ID_MIN_VALUE)
+    b.mov_wr(20, 0)
+    b.mov_x64(9, MS_TABLE)
+    _r(b, 0x2A1F03EA, 'mov w10, wzr')
+    b.label('ms_find')                         # first entry <= current (table is fastest first)
+    _r(b, 0x8B2A4D2B, 'add x11, x9, w10, uxtw #3')
+    _r(b, 0xB940016C, 'ldr w12, [x11]')
+    _r(b, 0x6B14019F, 'cmp w12, w20')
+    b.b_cond('le', 'ms_found')
+    _r(b, 0x1100054A, 'add w10, w10, #1')
+    _r(b, 0x7100F15F, 'cmp w10, #0x3c')
+    b.b_cond('lo', 'ms_find')
+    _r(b, 0x5280076A, 'mov w10, #0x3b')
+    b.label('ms_found')
+    _r(b, 0x4B13014A, 'sub w10, w10, w19')       # positive delta: faster (lower index)
+    _r(b, 0x7100015F, 'cmp w10, #0')
+    _r(b, 0x1A8AB3EA, 'csel w10, wzr, w10, lt')
+    _r(b, 0x7100ED5F, 'cmp w10, #0x3b')
+    _r(b, 0x5280076C, 'mov w12, #0x3b')
+    _r(b, 0x1A8AC18A, 'csel w10, w12, w10, gt')
+    _r(b, 0x8B2A4D2B, 'add x11, x9, w10, uxtw #3')
+    _r(b, 0xB9400176, 'ldr w22, [x11]')
+    b.cbnz_w(21, 'ms_manual')
+    _load_id(b, 0, ID_MIN_TYPE)
+    b.mov_w(1, 1)
+    b.bl(SET_ITEM)
+    b.label('ms_manual')
+    _r(b, 0x6B1402DF, 'cmp w22, w20')
+    b.b_cond('eq', 'ms_used')
+    _load_id(b, 0, ID_MIN_VALUE)
+    b.mov_wr(1, 22)
+    b.bl(SET_ITEM)
+    b.label('ms_used')
+    b.mov_w(22, 1)
+    b.label('ms_done')
+    b.mov_wr(0, 22)
+    b.ldr_x(22, 31, 0x20)
+    b.ldp(20, 21, 0x10)
+    b.ldp_post(19, 30, 0x30)
+    b.ret()
+    # ---- h5: minimum shutter speed in the live-view shutter field while ISO is held
+    b.label('ov_index')                        # w0 = display index of the minimum shutter speed, or -1
+    b.stp_pre(19, 30, -0x20)
+    b.bl('ov_held')
+    b.cbz_w(0, 'ov_none')
+    _get(b, ID_EXPOSURE_MODE)
+    b.cmp_wi(0, EXPOSURE_A)
+    b.b_cond('eq', 'ov_mode')
+    b.cmp_wi(0, EXPOSURE_P)
+    b.b_cond('ne', 'ov_none')
+    b.label('ov_mode')
+    _get(b, ID_MIN_TYPE)
+    b.cbz_w(0, 'ov_none')
+    _get(b, ID_MIN_VALUE)
+    b.mov_wr(19, 0)
+    b.mov_x64(9, MS_TABLE)
+    _r(b, 0x2A1F03EA, 'mov w10, wzr')
+    b.label('ov_find')
+    _r(b, 0x8B2A4D2B, 'add x11, x9, w10, uxtw #3')
+    _r(b, 0xB940016C, 'ldr w12, [x11]')
+    _r(b, 0x6B13019F, 'cmp w12, w19')
+    b.b_cond('le', 'ov_found')
+    _r(b, 0x1100054A, 'add w10, w10, #1')
+    _r(b, 0x7100F15F, 'cmp w10, #0x3c')
+    b.b_cond('lo', 'ov_find')
+    _r(b, 0x5280076A, 'mov w10, #0x3b')
+    b.label('ov_found')
+    b.mov_x64(11, BASE + OV_MAP_AT)
+    b.ldrb_idx(0, 11, 10)
+    b.b('ov_out')
+    b.label('ov_none')
+    _r(b, 0x12800000, 'mov w0, #-1')
+    b.label('ov_out')
     b.ldp_post(19, 30, 0x20)
     b.ret()
-    # -- ip_set_iso(w0 = value): first enabled table entry >= value (else the last), commit type + value, index
-    b.label('ip_set_iso')
-    b.stp_pre(19, 30, -0x40)
-    b.stp(20, 21, 0x10)
-    b.mov_wr(19, 0)
-    b.add_xi(0, 31, 0x20)
-    b.str_w(31, 31, 0x20)
-    b.bl(IP_TABLE_FN)
-    b.mov_x(20, 0)
-    b.ldr_w(9, 31, 0x20)                       # count
-    b.cbz_w(9, 'ip_set_out')
-    b.mov_w(21, 0)
-    b.label('ip_find')
-    b.add_x(10, 20, 21, lsl=4)
-    b.ldrb_w(11, 10, 0xC)
-    b.cbz_w(11, 'ip_next')
-    b.ldr_w(11, 10, 4)
-    b.cmp_w(11, 19)
-    b.b_cond('ge', 'ip_found')
-    b.label('ip_next')
-    b.add_xi(21, 21, 1)
-    b.cmp_w(21, 9)
-    b.b_cond('lo', 'ip_find')
-    _r(b, 0x51000535, 'sub w21, w9, #1')
-    b.add_x(10, 20, 21, lsl=4)
-    b.label('ip_found')
-    b.mov_x64(8, IP_INDEX)
-    b.str_w(21, 8)
-    b.mov_w(2, 0)                              # n
-    b.ldr_w(11, 10)                            # type
-    _r(b, 0x12B0000C, 'mov w12, #0x7fffffff')
-    b.cmp_w(11, 12)
-    b.b_cond('eq', 'ip_no_type')
-    _load_id(b, 12, ID_ISO_TYPE)
-    b.str_w(12, 31, 0x28)
-    b.str_w(11, 31, 0x30)
-    b.mov_w(2, 1)
-    b.label('ip_no_type')
-    _load_id(b, 12, ID_ISO)
-    b.ldr_w(11, 10, 4)
-    b.add_xi(13, 31, 0x28)
-    _r(b, 0xB82259AC, 'str w12, [x13, w2, uxtw #2]')
-    b.add_xi(13, 31, 0x30)
-    _r(b, 0xB82259AB, 'str w11, [x13, w2, uxtw #2]')
-    b.add_xi(2, 2, 1)
-    b.add_xi(0, 31, 0x28)
-    b.add_xi(1, 31, 0x30)
-    b.bl(IP_SET_ITEMS)
-    b.label('ip_set_out')
-    b.ldp(20, 21, 0x10)
-    b.ldp_post(19, 30, 0x40)
-    b.ret()
+    b.label('ov_state')
+    _ip_save(b)
+    b.bl('ov_index')
+    _tbnz(b, 0, 31, 'ov_state_out')
+    _r(b, 0xB9000EC0, 'str w0, [x22, #0xc]')
+    b.label('ov_state_out')
+    _ip_load(b)
+    _r(b, OV_STATE_STOCK, 'ldr w8, [x22, #0xc]')
+    b.b(OV_STATE_SITE + 4)
+    b.label('ov_color')
+    _ip_save(b)
+    b.bl('ov_index')
+    _tbnz(b, 0, 31, 'ov_color_out')
+    b.mov_w(19, OV_COLOR)
+    b.label('ov_color_out')
+    _ip_load(b)
+    _r(b, OV_COLOR_STOCK, 'ldr w20, [x20, #0xc]')
+    b.b(OV_COLOR_SITE + 4)
     listing = b.listing(cs)
     for index, text in getattr(b, 'expect', {}).items():
         if _norm(listing[index][2]) != _norm(text):
@@ -2923,25 +3039,77 @@ def ai_code(cs, at):
     return b, b.bytes(), listing
 
 
+OV_MAP = []
+
+
+def ov_map(img):
+    """Minimum shutter table index (60) -> live-view shutter display index (nearest third-stop value)."""
+    import math
+    def cstr(a):
+        o = a - BASE
+        return img.old[o:img.old.index(b'\0', o)].decode()
+    disp = []
+    for k in range(OV_DISP_COUNT):
+        t = cstr(struct.unpack_from('<Q', img.old, OV_DISP_STRINGS - BASE + 8 * k)[0])
+        if k < 2:
+            continue
+        sec = float(t[:-1]) if t.endswith('"') else 1.0 / float(t)
+        disp.append((k, math.log2(sec)))
+    out = []
+    for k in range(MS_COUNT):
+        code = struct.unpack_from('<i', img.old, MS_TABLE - BASE + 8 * k)[0]
+        l = -code / 24.0
+        out.append(min(disp, key=lambda d: abs(d[1] - l))[0])
+    return out
+
+
+OV_ISO_MAP = []
+
+
+def ov_iso_map():
+    out = []
+    hi = [(1 / 3, 105), (1 / 2, 106), (2 / 3, 107), (1, 108), (4 / 3, 109), (3 / 2, 110), (5 / 3, 111), (2, 112)]
+    for k in range(61):
+        c = MAX_LO + 4 * k
+        if c <= 312:
+            out.append(6 + (c - MAX_LO) // 4)
+        else:
+            ev = (c - 312) / 24
+            out.append(min(hi, key=lambda h: abs(h[0] - ev))[1])
+    return out
+
+
 def auto_iso(img, cs):
-    """ISO button held with Auto ISO on edits the Auto ISO maximum (h1 swap, h2 Auto ISO-off restore)."""
-    require(img.u32(IP_PRESS - BASE) == IP_PRESS_STOCK and img.u32(IP_RELEASE - BASE) == IP_RELEASE_STOCK,
-            'stock hold tracker stores differ')
+    """h5: ISO held with Auto ISO on: main dial = Auto ISO maximum, sub dial (P / A) = minimum shutter speed, both shown in the
+    live-view ISO / shutter fields."""
     require(img.u32(IP_DIAL - BASE) == IP_DIAL_STOCK, 'stock ISO dial routine entry differs')
-    require(IP_RAM == BASE + 0x8A2F10 + 0xA0F800000 - 0x40200000, 'swap state address')
-    require(not any(img.old[0x8A2F10:0x8A2F18]), 'swap state not in the zero gap')
+    ms = [struct.unpack_from('<i', img.old, MS_TABLE - BASE + 8 * k)[0] for k in range(MS_COUNT)]
+    require(ms[0] == 336 and ms[-1] == -120 and ms == sorted(ms, reverse=True) and len(set(ms)) == MS_COUNT,
+            'stock minimum shutter speed table differs')
+    for step, table, count in AI_TABLES:
+        values = [struct.unpack_from('<I', img.old, table - BASE + 8 * k)[0] for k in range(count)]
+        require(values[0] == 120 and values[-1] == 360 and values == sorted(values) and len(set(values)) == count,
+                f'stock maximum sensitivity table {table:#x} differs')
+    require(img.u32(OV_ISO_SITE - BASE) == OV_ISO_STOCK, 'ISO display clamp differs')
+    OV_ISO_MAP[:] = ov_iso_map()
+    OV_MAP[:] = ov_map(img)
+    require(img.u32(OV_STATE_SITE - BASE) == OV_STATE_STOCK and img.u32(OV_COLOR_SITE - BASE) == OV_COLOR_STOCK,
+            'overlay sites differ')
     code, code_bytes, listing = ai_code(cs, va(AI_AT))
-    require(AI_AT + len(code_bytes) <= AI_LIMIT, 'auto ISO code area too small')
-    img.put(AI_AT, code_bytes, 'code: Auto ISO maximum on the ISO hold',
+    require(AI_AT + len(code_bytes) <= OV_MAP_AT, 'auto ISO code area too small')
+    img.put(OV_MAP_AT, bytes(OV_MAP), 'Auto ISO: minimum shutter -> shutter display index map', expect_zero=True)
+    img.put(OV_ISO_MAP_AT, bytes(OV_ISO_MAP), 'Auto ISO: maximum -> ISO display key map', expect_zero=True)
+    img.put(AI_AT, code_bytes, 'code: Auto ISO dials (ISO held: main = maximum, sub = minimum shutter, shown live)',
             expect_zero=True)
-    img.put(IP_PRESS - BASE, struct.pack('<I', _b_word(IP_PRESS, code.labels['ip_press'])),
-            'hold tracker press store -> ip_press (ISO: swap in the Auto ISO maximum)', expect=struct.pack('<I', IP_PRESS_STOCK))
-    img.put(IP_RELEASE - BASE, struct.pack('<I', _b_word(IP_RELEASE, code.labels['ip_release'])),
-            'hold tracker release store -> ip_release (ISO: store the maximum, restore the ISO)',
-            expect=struct.pack('<I', IP_RELEASE_STOCK))
     img.put(IP_DIAL - BASE, struct.pack('<I', _b_word(IP_DIAL, code.labels['ip_dial'])),
-            'ISO dial routine entry -> ip_dial (Auto ISO toggled during the hold: saved ISO back first)',
+            'ISO dial routine entry -> ip_dial (ISO + sub dial: Auto ISO minimum shutter speed in P / A)',
             expect=struct.pack('<I', IP_DIAL_STOCK))
-    return dict(code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
+    img.put(OV_STATE_SITE - BASE, struct.pack('<I', _b_word(OV_STATE_SITE, code.labels['ov_state'])),
+            'shooting-state builder shutter index -> ov_state (minimum shutter while ISO is held)', expect=struct.pack('<I', OV_STATE_STOCK))
+    img.put(OV_COLOR_SITE - BASE, struct.pack('<I', _b_word(OV_COLOR_SITE, code.labels['ov_color'])),
+            'shutter field colour -> ov_color (yellow while the minimum is shown)', expect=struct.pack('<I', OV_COLOR_STOCK))
+    img.put(OV_ISO_SITE - BASE, struct.pack('<I', _b_word(OV_ISO_SITE, code.labels['ov_iso'])),
+            'shooting-state builder ISO keys -> ov_iso (maximum while ISO is held)', expect=struct.pack('<I', OV_ISO_STOCK))
+    return dict(ov_map=OV_MAP, iso_map=OV_ISO_MAP, code=dict(at=hex(va(AI_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
-                sites=[hex(IP_PRESS), hex(IP_RELEASE), hex(IP_DIAL)], ram=hex(IP_RAM), end=hex(va(AI_AT) + len(code_bytes)))
+                sites=[hex(IP_DIAL), hex(OV_STATE_SITE), hex(OV_COLOR_SITE), hex(OV_ISO_SITE)], end=hex(va(AI_AT) + len(code_bytes)))

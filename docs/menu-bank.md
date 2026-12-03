@@ -33,7 +33,7 @@ Framing grid
 - The focus shift additions (end point, frame estimate, current focus distance, i-menu start) and the Custom frame grid have been **tested on the camera and work**. They were also checked offline (independent verifier, instruction-level harness, menus in a QEMU emulator).
 - **e0 interval timer below 1 s: not tested on a camera.** Checked offline only: verifier, an instruction-level harness of the changed firmware routines, and the Interval page in the emulator (0.0 / 0.1 / 0.2 s steps, OK stores 0.1 s and 0 s, the page reopens on the stored 0.1 s, 01:00'00" still shows the stock form). The emulator cannot run a real interval series (its clock is not set).
 - **g0 one folder per day: not tested on a camera.** Checked offline: verifier, instruction-level harness (22 checks, the stock image is detected), and the Storage folder page in the emulator (the row, OK toggles OFF → ON → OFF → ON). A shot could not be taken in the emulator (its capture path faulted, with the stock firmware as well).
-- **h4 Auto ISO maximum:** the ISO hold swap works on the camera (user, h1); the Auto ISO switch-off fix (h2) is not camera-tested. Minimum shutter speed control removed in h4. Checked offline: verifier, instruction-level harness (32 checks) (see [Auto ISO maximum](#auto-iso-maximum-on-the-iso-hold-h4)).
+- **h5 Auto ISO dials with live display:** camera-tested as the o2 test build (same code): ISO held + main dial = maximum shown in the ISO field, + sub dial (P / A) = minimum shutter shown in the shutter field, rear screen and viewfinder. Checked offline: verifier, instruction-level harness (49 checks), emulator (see [Auto ISO dials](#auto-iso-dials-with-live-display-h5)).
 - A test raising Multiple exposure above 10 shots froze the camera ("busy") and was reverted; it is not in the current build.
 
 ## Build and verify
@@ -85,37 +85,40 @@ Notes
 
 Firmware sites (all in 3.11 addresses): page step 0x405EB7F8, OK handler 0x405EBB14 / 0x405EBB28 / 0x405EBB34, Interval row text 0x405F5008..0x405F5024 (sub-second form only with hours and minutes at 0), start check 0x40FB2220, shot timing 0x40FBDEFC and 0x40FBDF5C, time to next shot 0x40FCAD3C (guard code after the Custom frame code in the GUI area). The harness `tests/interval_harness` runs the changed routines from the built image under QEMU with stubs for what they call (25 checks); run against the official image it detects the stock behaviour, including the endless loop.
 
-## Auto ISO maximum on the ISO hold (h4)
+## Auto ISO dials with live display (h5)
 
-Photo mode **with Auto ISO on** only; with Auto ISO off everything works as stock.
+Photo mode **with Auto ISO on** only; with Auto ISO off both dials work as stock.
 
-**Holding the ISO button (or any button assigned the ISO function) edits the Auto ISO maximum sensitivity** (Photo shooting menu › ISO sensitivity settings › Auto ISO sensitivity control › Maximum sensitivity), shown in the stock ISO display. On the press the ISO setting is temporarily replaced by the maximum, so the ISO box shows the maximum; the main dial changes it with the stock steps (including Hi 0.3 … Hi 2.0). On the release the value reached becomes the maximum (at least ISO 100, at most Hi 2.0) and the ISO setting goes back to what it was before the press. While the button is held, the camera really uses the maximum as its ISO setting.
-- ISO + sub dial switches Auto ISO on / off as stock. Switching Auto ISO off during the hold puts the ISO setting back to its value from before the press at once (the box shows it), and the maximum is not changed.
-- Not swapped: movie mode, Auto ISO off at the press, and while a "Recall shooting functions" button is being configured.
-- If the camera is switched off while ISO is held, the ISO setting stays at the maximum value.
+**Hold the ISO button (or any button assigned the ISO function):**
+- **Main dial: Auto ISO maximum sensitivity** (Photo shooting menu › ISO sensitivity settings › Auto ISO sensitivity control › Maximum sensitivity), in the steps of the menu (1/3, 1/2 or 1 EV, following the ISO sensitivity step value), clamped at ISO 100 and Hi 2.0. While ISO is held the **ISO field shows the maximum**.
+- **Sub dial, in P and A: Auto ISO minimum shutter speed.** The first click switches it from Auto to a manual value; each click is one step of the menu list (1/32000 … 30 s). While ISO is held (and the minimum is manual) the **shutter field shows the minimum in yellow**. In S and M the sub dial switches Auto ISO on / off as stock.
+- The ISO setting itself is never changed (no swap); a photo taken while ISO is held uses normal Auto ISO. On release both fields return to the stock readouts.
+- Works on the rear monitor and in the viewfinder (live view). Not shown: top control panel, information display without live view, playback.
 
-History: h0 stepped the maximum directly (invisible); h1 = the hold swap (works on the camera); h2 = h1 + the Auto ISO switch-off fix; h0..h2 also set the minimum shutter speed with the A-mode free dial, h3 moved that to ISO + sub dial. **h4 removes every minimum shutter speed change** (the setting is shown nowhere while it changes, so dial control was not practical); the free dial and ISO + sub dial are stock again. h4's code is h2's code without the free-dial part (the ISO hold code is byte-identical to h2).
+**Camera test (o2 test build, byte-identical code):** works as described, as fast as the stock ISO display, on the rear screen and in the viewfinder; active only in P and A (user, 2026-12-03).
 
-Firmware sites (3.11 addresses):
-- Input task button-hold tracker `0x40D4CA68`: the held function id is kept at `0xA0321EE08` (ISO = 5). The press store `str w26, [x29]` at `0x40D4CD14` and the release store `str wzr, [x29]` at `0x40D4CDE0` become branches to the new code, which repeats the stock store and keeps x0..x17 / x30. Press with id 5: restore a swap still recorded (missed release), then, in photo (`0x218C` = 0) with Auto ISO on (`0x700060A`) and outside the recall-editing case (`0x60017D7` bit 4 with GUI state `[0xA0281DFCC + 0x60]` = 0x27, or with byte `0xA0321EF84` set), save IsoSense `0x7000201` and set the ISO to the maximum `0x300060B`. Release with id 5: if a swap is recorded and Auto ISO is still on, maximum = IsoSense (clamped 120..360) through the set-item API `0x410D61D0`, then the saved ISO back.
-- Setting the ISO uses the stock ISO dial routine's own pieces: the table from `0x40D4E26C(&count)` (16-byte entries {type or 0x7FFFFFFF, value, …, enabled byte at +0xC}), the first enabled entry at or above the wanted value, IsoSenseType `0x7000200` (when the entry has a type) and IsoSense committed together through `0x40D52770(ids, values, n)`, and the routine's current index `0xA0321EFC4` updated so the next dial click steps from the new value.
-- The ISO dial routine's first instruction (`sub sp, sp, #0x70` at `0x40D4654C`) becomes a branch to `ip_dial`: on a sub-dial delta (the Auto ISO toggle) with a swap recorded, the saved ISO is set back (same table / index path) and the swap cleared, then the stock routine runs (and switches Auto ISO).
-- Swap state in the zero gap (text RW alias, zero at every boot): flag `0xA10002F10`, saved ISO `0xA10002F14`.
-- The code is at `0x409FC000` (free text after the pre-capture cave; copied by the loader and executable, as the pre-capture code before it). The old free-dial site `0x40D2F094` is stock (the verifier checks it).
+History: h0 stepped the maximum invisibly; h1–h4 edited it through a swap of the ISO setting during the hold (h2: restore on Auto ISO off; h3: minimum on ISO + sub; h4: minimum removed); o2 (test branch `overlay-test`) introduced the direct maximum and the live display; h5 = o2 merged.
 
-Checks: the verifier (three sites, code shape, calls, item ids, stores, exits, old free-dial site stock); `tests/auto_iso_harness` (32 checks under QEMU with stubs: swap / restore values and ISO types, table index, disabled and out-of-range entries, clamps, Auto ISO off before or during the hold, movie, recall editing, other held functions, missed release, preserved registers; the stock image is detected). Emulator runs of h1 / h2 apply (same code). Camera: the hold swap works (h1); the switch-off fix (h2) has not been reported on yet.
+How the display works: the live-view info strip is built from display items (table `0x42AE79A0`); the GUI shooting-state builder `0x404249A0` copies each field's display value into the state block `0xA032CFC50`, and the item drawers turn it into text through the stock text routine `0x4041F150(font class, item, variant, text, colour)`. h5 substitutes the values at the builder's clamps while ISO is held, so the stock compare redraws the fields with the stock fonts:
+- shutter: `0x40424D28` (`ldr w8, [x22, #0xc]`, display index 0..84, strings `0x42AFA1A8`) → `ov_state`; drawer colour `0x4041F46C` → `ov_color` (colour 0x3C = yellow);
+- ISO: `0x40424D54` (`ldrb w8, [x22, #0x41]`, keys `0x42B04D6C`: 6 = ISO 100, +2 per 1/3 EV … 54 = 25600, 105 … 112 = Hi 0.3 … Hi 2.0) → `ov_iso` (writes +0x41 actual ISO and +0x1AC boxed value).
+Condition: held function id `0xA0321EE08` == 5, photo (`0x218C` = 0), Auto ISO on (`0x700060A`); the shutter also needs P / A (`0x2123` = 0x1D / 0x1F) and a manual minimum (`0x200060E` = 1).
 
-**Display of the minimum shutter speed** (why it was removed): the ISO box while ISO is held is drawn from copies of the shooting-state block (`0xA032CFC50`); the shutter field has no button and no box state in the stock firmware, and in P / A the shutter readout is the metered result, not a setting. Showing the minimum needs new drawing code; no easy route was found.
+Dials: the ISO dial routine `0x40D4654C(main, sub, flag)` first instruction → `ip_dial`: main delta → `mx_dial` (table `0x43A19770` / `0x43A196D0` / `0x43A19858` by ISO step `0x60017F4`, first entry ≥ current, + delta, clamped, set-item `0x300060B`; not in movie, Auto ISO off or the "Recall shooting functions" editing case), sub delta → `ms_dial` (`0x200060E` = 1, `0x2000610` through the 60-entry table `0x42B28508`); a used delta is removed from the stock call. Two 60 / 61-byte maps at payload `0x89FF00` / `0x89FF40` (minimum table index → shutter display index, (maximum − 120) / 4 → ISO key). The hold tracker press / release stores and the old free-dial site are stock.
+
+Checks: the verifier (four entry branches, replayed stock instructions, calls GetDS / set-item only, item ids and set items, stores only to the three display fields, exits, both maps re-derived from the stock tables, hold tracker and free dial stock; six deliberate mutations, including the h4 image, are rejected); `tests/auto_iso_harness` (49 checks under QEMU: maximum steps for the three ISO step tables, clamps, between-entry values, Auto ISO off / movie / recall editing, minimum steps and clamps, P / A / S / M, both dials in one call, ISO keys for ISO 100 … Hi 2.0 and the clamps, shutter indices 1/16000 … 30 s, held / not held / other function / Auto ISO off / movie, colour, preserved registers; the stock image is detected); emulator runs of o2 (maximum 25600 → Hi 0.3 → Hi 0.7 → Hi 0.3 in the ISO field, minimum 1/3200 / 1/2500 in the shutter field, ISO setting never written).
 
 Build:
 
 ```sh
-python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag h4 --precapture --lossless-he --stop-budget 3 --pixelshift --output build/bank-photo
-python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag h4 --precapture --lossless-he --stop-budget 3 --pixelshift
+python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag h5 --precapture --lossless-he --stop-budget 3 --pixelshift --output build/bank-photo
+python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag h5 --precapture --lossless-he --stop-budget 3 --pixelshift
 python tests/auto_iso_harness/run.py build/bank-photo/Z_8_0420.bin --qemu /path/to/qemu-system-aarch64
 ```
 
-Expected: `Z_8_0420.bin`, SHA-256 `005e5e28cf0fc3fe8c138037205134d586e66609599be2f5e0a5be6231a6f24e` (h3 was `4db791ce9d7ce8b79aab95097e2f300153056644101552c67e8c2a2cb37c09c8`, h2 `89e55be061082b37f00d958a8a1c4ce4e7b0ba2e6432fca62bc14b2d9605d2db`, h1 `19ca7b4ea681dd8562b3033dc6a9da977ded1ba0e1715e8e734ba4d738a0513d`).
+Expected: `Z_8_0420.bin`, SHA-256 `e371352c57069a964eaea70e14d1f9916792433705d94107ef5b5f825bf705f5` (o2 `d94b104ebd38960c4d51c19f8e34c973460036ab8ddff6ca7138dba35bb0368c`, h4 `005e5e28cf0fc3fe8c138037205134d586e66609599be2f5e0a5be6231a6f24e`, h3 `4db791ce9d7ce8b79aab95097e2f300153056644101552c67e8c2a2cb37c09c8`, h2 `89e55be061082b37f00d958a8a1c4ce4e7b0ba2e6432fca62bc14b2d9605d2db`, h1 `19ca7b4ea681dd8562b3033dc6a9da977ded1ba0e1715e8e734ba4d738a0513d`).
+
+**Other live-view fields drawn through the same text routine** (candidates for the same route): aperture, remaining shots / buffer / card codes, second countdowns, movie / recording time, timecode, focus distance, focal length, "n/m" counters and other numeric counters. Icons are image resources (choice among the item's own images only).
 
 ## Pre-capture stop budget (g1)
 
