@@ -142,9 +142,10 @@ def windows(version, tag, n, stock):
         'state 0x1E page record pointer': (DF_PAGE_PTR, 8),
         'Storage folder refresh callback': (DF_CALLBACK, 8),
         'Auto ISO dial code': (AI_AREA[0], AI_AREA[1] - AI_AREA[0]),
-        'ISO hold press store': (IP_PRESS - BASE, 4),
-        'ISO hold release store': (IP_RELEASE - BASE, 4),
         'ISO dial routine entry': (IP_DIAL - BASE, 4),
+        'shutter display index clamp': (OV_STATE_SITE - BASE, 4),
+        'shutter display colour': (OV_COLOR_SITE - BASE, 4),
+        'ISO display key clamp': (OV_ISO_SITE - BASE, 4),
     }
     for k in range(64):
         e, a = struct.unpack_from('<2Q', stock, FS_MENU_TABLE - BASE + 32 * k)
@@ -283,7 +284,8 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
               {f'daily folder release check {a:#x}' for a in DF_SITES} | \
-              {'Auto ISO dial code', 'ISO hold press store', 'ISO hold release store', 'ISO dial routine entry'} | set(pc)
+              {'Auto ISO dial code', 'ISO dial routine entry', 'shutter display index clamp', 'shutter display colour',
+               'ISO display key clamp'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -808,17 +810,24 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
                 gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, auto_iso=ai, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
 
 
-# h0: ISO button + main dial -> Auto ISO maximum sensitivity while Auto ISO is on (photo)
+# o2 (overlay-test): ISO held with Auto ISO on: main dial -> Auto ISO maximum, sub dial (P / A) -> minimum shutter
+# speed, both shown in the live-view ISO / shutter fields through the shooting-state builder's display clamps.
 AI_AREA = (0x89C000, 0x8A0000)
-IP_PRESS, IP_PRESS_STOCK = 0x40D4CD14, 0xB90003BA        # str w26, [x29]  (hold tracker: held function id)
-IP_RELEASE, IP_RELEASE_STOCK = 0x40D4CDE0, 0xB90003BF    # str wzr, [x29]
-IP_RAM = 0xA10002F10
+IP_PRESS, IP_PRESS_STOCK = 0x40D4CD14, 0xB90003BA        # hold tracker stores: must be stock (no swap in o2)
+IP_RELEASE, IP_RELEASE_STOCK = 0x40D4CDE0, 0xB90003BF
 IP_DIAL, IP_DIAL_STOCK = 0x40D4654C, 0xD101C3FF          # sub sp, sp, #0x70
-IP_INDEX = 0xA0321EFC4
-IP_TABLE_FN, IP_SET_ITEMS = 0x40D4E26C, 0x40D52770
-AI_IDS = {0x218C, 0x700060A, 0x60017D7, 0x7000201, 0x300060B, 0x2123, 0x200060E, 0x2000610}
+OV_STATE_SITE, OV_STATE_STOCK = 0x40424D28, 0xB9400EC8   # ldr w8, [x22, #0xc]
+OV_COLOR_SITE, OV_COLOR_STOCK = 0x4041F46C, 0xB9400E94   # ldr w20, [x20, #0xc]
+OV_ISO_SITE, OV_ISO_STOCK = 0x40424D54, 0x394106C8       # ldrb w8, [x22, #0x41]
+OV_MAP_AT, OV_ISO_MAP_AT = 0x89FF00, 0x89FF40
+OV_DISP_STRINGS, OV_DISP_COUNT = 0x42AFA1A8, 85
+ISO_KEYS = 0x42B04D6C
+IP_HELD = 0xA0321EE08
+IP_GUI_STATE, IP_RECALL_FLAG = 0xA0281DFCC + 0x60, 0xA0321EF84
+AI_TABLES = ((0x43A19770, 29), (0x43A196D0, 20), (0x43A19858, 11))
+AI_IDS = {0x218C, 0x700060A, 0x60017D7, 0x60017F4, 0x300060B, 0x2123, 0x200060E, 0x2000610}
 AI_SET_IDS = [0x300060B, 0x200060E, 0x2000610]
-MS_SITE, MS_SITE_STOCK = 0x40D2F094, 0x3400453C   # h0..h2 free-dial site: must be stock again (h3)
+MS_SITE, MS_SITE_STOCK = 0x40D2F094, 0x3400453C   # h0..h2 free-dial site: must be stock
 MS_TABLE, MS_COUNT = 0x42B28508, 60
 SET_ITEM_API = 0x410D61D0
 GET_DS = 0x41012C84
@@ -829,49 +838,51 @@ def _branch_target(word, at):
     return at + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
 
 
+def _cstr(eg, a):
+    o = a - BASE
+    return eg[o:eg.index(b'\0', o)].decode()
+
+
 def verify_auto_iso(eg0, eg1):
-    """h1 checks, independent of the builder: the three entry branches, code shape, calls, item ids, stores, exits."""
-    require(eg1[MS_SITE - BASE:MS_SITE - BASE + 4] == eg0[MS_SITE - BASE:MS_SITE - BASE + 4], 'free-dial easy EC test must be stock (h3)')
-    for site, stock in ((IP_PRESS, IP_PRESS_STOCK), (IP_RELEASE, IP_RELEASE_STOCK), (IP_DIAL, IP_DIAL_STOCK)):
-        require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock, f'stock instruction at {site:#x} differs')
+    """o2 checks, independent of the builder: four entry branches, replayed instructions, code shape, calls, item ids,
+    stores, exits, both display maps re-derived from the stock tables, hold tracker and free dial stock."""
+    for site in (MS_SITE, IP_PRESS, IP_RELEASE):
+        require(eg1[site - BASE:site - BASE + 4] == eg0[site - BASE:site - BASE + 4], f'{site:#x} must be stock (o2)')
+    sites = ((IP_DIAL, IP_DIAL_STOCK, 'sub sp, sp, #0x70'), (OV_STATE_SITE, OV_STATE_STOCK, 'ldr w8, [x22, #0xc]'),
+             (OV_COLOR_SITE, OV_COLOR_STOCK, 'ldr w20, [x20, #0xc]'), (OV_ISO_SITE, OV_ISO_STOCK, 'ldrb w8, [x22, #0x41]'))
     entries = {}
-    for site in (IP_PRESS, IP_RELEASE, IP_DIAL):
+    for site, stock, _ in sites:
+        require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock, f'stock instruction at {site:#x} differs')
         word = struct.unpack_from('<I', eg1, site - BASE)[0]
         require(word >> 26 == 0b000101, f'{site:#x} is not a branch')
         entries[site] = _branch_target(word, site)
-        require(BASE + AI_AREA[0] <= entries[site] < BASE + AI_AREA[1], f'{site:#x} branch target outside the auto ISO area')
+        require(BASE + AI_AREA[0] <= entries[site] < BASE + OV_MAP_AT, f'{site:#x} branch target outside the code area')
     require(not any(eg0[AI_AREA[0]:AI_AREA[1]]), 'auto ISO area not free in the stock image')
-    require(not any(eg0[0x8A2F10:0x8A2F18]) and not any(eg1[0x8A2F10:0x8A2F18]) and
-            IP_RAM == BASE + 0x8A2F10 + 0xA0F800000 - 0x40200000, 'swap state not in the zero gap')
-    lo = min(entries.values())
-    require(lo == BASE + AI_AREA[0], 'auto ISO code start')
-    hi = BASE + AI_AREA[1]
+    lo = BASE + AI_AREA[0]
+    require(min(entries.values()) == lo, 'auto ISO code start')
+    hi = BASE + OV_MAP_AT
     while hi > lo and not any(eg1[hi - 4 - BASE:hi - BASE]):
         hi -= 4
     rows = disasm(eg1[lo - BASE:hi - BASE], lo)
     require(len(rows) == (hi - lo) // 4, 'auto ISO code does not decode')
     by = {a: (m, o) for a, m, o in rows}
-    # the stock stores are replayed: first instruction of the press code, last but one of the release code
-    require(by[entries[IP_PRESS]] == ('str', 'w26, [x29]'), 'press: stock store not replayed first')
-    exits = {IP_PRESS + 4, IP_RELEASE + 4, IP_DIAL + 4}
-    dial_tail = [a for a, m, o in rows if m == 'b' and o == hex(IP_DIAL + 4)]
-    require(len(dial_tail) == 1 and by[dial_tail[0] - 4] == ('sub', 'sp, sp, #0x70'), 'ISO dial routine: stock first instruction not replayed')
-    require(by[entries[IP_DIAL]][0] == 'cbz' and by[entries[IP_DIAL]][1].startswith('w1,'), 'ISO dial routine: only a sub delta is handled')
-    rel_tail = [a for a, m, o in rows if m == 'b' and o == hex(IP_RELEASE + 4)]
-    require(len(rel_tail) == 1 and by[rel_tail[0] - 4] == ('str', 'wzr, [x29]'), 'release: stock store not replayed')
+    exits = {site + 4 for site, _, _ in sites}
+    for site, _, text in sites:
+        tail = [a for a, m, o in rows if m == 'b' and o == hex(site + 4)]
+        m, o = text.split(' ', 1)
+        require(len(tail) == 1 and by[tail[0] - 4] == (m, o), f'{site:#x}: stock instruction not replayed before the exit')
     consts, calls, ids, sets, cur, w0 = set(), set(), set(), [], None, None
     for a, m, o in rows:
         require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'auto ISO code: {m} at {a:#x}')
         if m.startswith('st') and not re.search(r'\[sp(, #-?0x[0-9a-f]+)?\]!?$', o):
-            require(o in ('w26, [x29]', 'wzr, [x29]', 'w20, [x19, #0x4]', 'w8, [x19]', 'wzr, [x19]', 'w21, [x8]',
-                          'w12, [x13, w2, uxtw #2]', 'w11, [x13, w2, uxtw #2]', 'wzr, [x8]'), f'auto ISO code: store {o} at {a:#x}')
+            require((m, o) in (('str', 'w0, [x22, #0xc]'), ('strb', 'w0, [x22, #0x41]'), ('strb', 'w0, [x22, #0x1ac]')),
+                    f'auto ISO code: store {m} {o} at {a:#x}')
         if m in ('b', 'bl') or m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
             tgt = int(o.split()[-1], 16)
             if m == 'bl' and not (lo <= tgt < hi):
-                require(tgt in (GET_DS, SET_ITEM_API, IP_TABLE_FN, IP_SET_ITEMS), f'auto ISO code: call at {a:#x} to {tgt:#x}')
+                require(tgt in (GET_DS, SET_ITEM_API), f'auto ISO code: call at {a:#x} to {tgt:#x}')
                 calls.add(tgt)
-                if tgt in (GET_DS, SET_ITEM_API):
-                    ids.add(w0)
+                ids.add(w0)
                 if tgt == SET_ITEM_API:
                     sets.append(w0)
             elif m == 'b' and not (lo <= tgt < hi):
@@ -891,12 +902,39 @@ def verify_auto_iso(eg0, eg1):
             if '#48' in o:
                 consts.add(cur)
     require(not exits, f'auto ISO code: stock exits not reached {sorted(map(hex, exits))}')
-    require(calls == {GET_DS, SET_ITEM_API, IP_TABLE_FN, IP_SET_ITEMS}, f'auto ISO code calls {sorted(map(hex, calls))}')
+    require(calls == {GET_DS, SET_ITEM_API}, f'auto ISO code calls {sorted(map(hex, calls))}')
     require(ids == AI_IDS, f'auto ISO code item ids {sorted(map(hex, ids))}')
     require(sets == AI_SET_IDS, f'auto ISO code set items {[hex(x) for x in sets]}')
-    require({IP_RAM, IP_INDEX, MS_TABLE} <= consts, 'auto ISO code: state / index / table addresses')
+    need = {IP_HELD, MS_TABLE, IP_GUI_STATE, IP_RECALL_FLAG, BASE + OV_MAP_AT, BASE + OV_ISO_MAP_AT} | {t for t, _ in AI_TABLES}
+    require(need <= consts, f'auto ISO code: addresses missing {sorted(map(hex, need - consts))}')
     v = [struct.unpack_from('<i', eg1, MS_TABLE - BASE + 8 * k)[0] for k in range(MS_COUNT)]
     require(v[0] == 336 and v[-1] == -120 and v == sorted(v, reverse=True), 'minimum shutter speed table')
+    for t, n in AI_TABLES:
+        vals = [struct.unpack_from('<I', eg1, t - BASE + 8 * k)[0] for k in range(n)]
+        require(vals[0] == 120 and vals[-1] == 360 and vals == sorted(vals), f'maximum sensitivity table {t:#x}')
+    # shutter map: minimum table entry -> display index whose string is within 1/6 EV of the entry
+    import math
+    smap = eg1[OV_MAP_AT:OV_MAP_AT + MS_COUNT]
+    for k, idx in enumerate(smap):
+        require(2 <= idx < OV_DISP_COUNT, f'shutter map entry {k} out of range')
+        t = _cstr(eg1, struct.unpack_from('<Q', eg1, OV_DISP_STRINGS - BASE + 8 * idx)[0])
+        sec = float(t[:-1]) if t.endswith('"') else 1.0 / float(t)
+        require(abs(math.log2(sec) + v[k] / 24.0) < 1 / 6, f'shutter map entry {k}: {t} for code {v[k]}')
+    # ISO map: (maximum - 120) / 4 -> ISO display key; every key exists in the stock key table, its string within
+    # 1/6 EV of the code for the codes the menu tables use
+    keys = {struct.unpack_from('<I', eg1, ISO_KEYS - BASE + 8 * k)[0]: k for k in range(102)}
+    imap = eg1[OV_ISO_MAP_AT:OV_ISO_MAP_AT + 61]
+    used = sorted({x for t, n in AI_TABLES for x in (struct.unpack_from('<I', eg1, t - BASE + 8 * k)[0] for k in range(n))})
+    hi_ev = {'Hi0.3': 1 / 3, 'Hi0.5': 1 / 2, 'Hi0.7': 2 / 3, 'Hi1.0': 1, 'Hi1.3': 4 / 3, 'Hi1.5': 3 / 2, 'Hi1.7': 5 / 3, 'Hi2.0': 2}
+    strings = 0x4B13000 + (0xA028424B8 - 0xA02808000)      # data image copy of the ISO strings (RAM 0xA028424B8)
+    for c in used:
+        key = imap[(c - 120) // 4]
+        require(key in keys, f'ISO map: key {key} for {c} not in the stock table')
+        t = _cstr(eg1, struct.unpack_from('<Q', eg1, strings + 8 * keys[key])[0])
+        ev = (8 + hi_ev[t]) if t in hi_ev else math.log2(float(t) / 100)
+        require(abs(ev - (c - 120) / 24) < 1 / 6, f'ISO map: {t} for maximum {c}')
+    require(not any(eg1[OV_MAP_AT + MS_COUNT:OV_ISO_MAP_AT]) and not any(eg1[OV_ISO_MAP_AT + 61:AI_AREA[1]]),
+            'auto ISO area: bytes after the maps')
     return dict(entries={hex(k): hex(v) for k, v in entries.items()}, end=hex(hi), ids=sorted(map(hex, ids)))
 
 
