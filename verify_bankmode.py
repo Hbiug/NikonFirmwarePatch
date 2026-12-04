@@ -86,6 +86,7 @@ DF_MOUNT_B, DF_MOUNT_B_STOCK = 0x408641D4, 0xB94027E0           # ldr w0, [sp, #
 DF_MOUNT_C, DF_MOUNT_C_STOCK, DF_MOUNT_C_TAKEN = 0x4086AADC, 0x350000F5, 0x4086AAF8   # cbnz w21, 0x4086aaf8
 DF_CLOCK_SITE, DF_CLOCK_STOCK, F_CLOCK_SET = 0x40CC8610, 0x17FFFE8C, 0x40CC8040
 DF_PENDING = 0xA10002F20
+DF_NOTICE_SITE, DF_TICK_SITE = 0x408703B4, 0x40407718      # h9 / i1 sites, stock again in i2
 DF_DONE = DF_PENDING + 1      # h8: set by the first card mount after power-on; later mounts skip the check
 F_ROOM, F_CAN_NEW, F_NEW_FOLDER, F_DATETIME = 0x4086A0CC, 0x4086A048, 0x40869F64, 0x40CC7B64
 F_GET_BYTES, F_SET_BYTES = 0x41012D68, 0x4101320C
@@ -148,20 +149,12 @@ def windows(version, tag, n, stock):
         **{f'grid picker table load {a:#x}': (a - BASE, 4) for a in PICK_LOADS},
         'state 0xB6 callbacks pointer': (pm.STATE_TABLE + pm.STATE_SIZE * 0xB6 + 0x28, 8),
         'state 0xB6 page record pointer': (pm.STATE_TABLE + pm.STATE_SIZE * 0xB6 + 0x50, 8),
-        'daily folder card-mount exit': (DF_MOUNT_SITE - BASE, 4),
-        'daily folder card-mount path B': (DF_MOUNT_B - BASE, 4),
-        'daily folder card-mount path C': (DF_MOUNT_C - BASE, 4),
-        'daily folder clock-set call': (DF_CLOCK_SITE - BASE, 4),
-        'state 0x1E page record pointer': (DF_PAGE_PTR, 8),
-        'Storage folder refresh callback': (DF_CALLBACK, 8),
         'Auto ISO dial code': (AI_AREA[0], AI_AREA[1] - AI_AREA[0]),
         'ISO dial routine entry': (IP_DIAL - BASE, 4),
         'shutter display index clamp': (OV_STATE_SITE - BASE, 4),
         'shutter display colour': (OV_COLOR_SITE - BASE, 4),
         'ISO display key clamp': (OV_ISO_SITE - BASE, 4),
         'bank copy loop: item copy call (h9)': (BC_COPY_SITE - BASE, 4),
-        'storage settings-notice handler entry (h9)': (BC_NOTICE_SITE - BASE, 4),
-        'shooting-screen tick entry (i1)': (BC_TICK_SITE - BASE, 4),
     }
     for k in range(64):
         e, a = struct.unpack_from('<2Q', stock, FS_MENU_TABLE - BASE + 32 * k)
@@ -299,12 +292,9 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
                'i-menu handler: focus shift case', 'custom frame menu records', 'grid routine: grid value test'} | \
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
-              {'daily folder card-mount exit', 'daily folder card-mount path B', 'daily folder card-mount path C',
-               'daily folder clock-set call'} | \
               {'Auto ISO dial code', 'ISO dial routine entry', 'shutter display index clamp', 'shutter display colour',
                'ISO display key clamp'} | \
-              {'bank copy loop: item copy call (h9)', 'storage settings-notice handler entry (h9)',
-               'shooting-screen tick entry (i1)'} | set(pc)
+              {'bank copy loop: item copy call (h9)'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -662,25 +652,19 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
         require(w >> 26 == 0b000101, f'interval hook {site:#x} is not a branch')
         d = w & 0x3FFFFFF
         iv_targets[site] = site + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
+    # i2: "Name folders by date" removed: every site it ever used is stock, its page and records are gone
     for site in DF_OLD_SITES:
         stock_call = 0x94000000 | (((F_ROOM - site) >> 2) & 0x3FFFFFF)
-        require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock_call and
-                struct.unpack_from('<I', eg1, site - BASE)[0] == stock_call, f'release folder check {site:#x} must be stock')
-    require(struct.unpack_from('<I', eg0, DF_FILE_SITE - BASE)[0] == DF_FILE_STOCK and
-            struct.unpack_from('<I', eg1, DF_FILE_SITE - BASE)[0] == DF_FILE_STOCK, 'file-creation wrapper entry must be stock (h7)')
-    df_entries = {}
-    for site, stock in ((DF_MOUNT_SITE, DF_MOUNT_STOCK), (DF_MOUNT_B, DF_MOUNT_B_STOCK), (DF_MOUNT_C, DF_MOUNT_C_STOCK),
-                        (DF_CLOCK_SITE, DF_CLOCK_STOCK)):
-        require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock, f'stock daily folder site {site:#x}')
-        w = struct.unpack_from('<I', eg1, site - BASE)[0]
-        require(w >> 26 == 0b000101, f'daily folder site {site:#x} is not a branch')
-        d = w & 0x3FFFFFF
-        df_entries[site] = site + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
-    df_lo = df_entries[DF_MOUNT_SITE]
-    iv_hi = df_lo
+        require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock_call, f'stock release folder check {site:#x}')
+    df_sites = list(DF_OLD_SITES) + [DF_FILE_SITE, DF_MOUNT_SITE, DF_MOUNT_B, DF_MOUNT_C, DF_CLOCK_SITE, DF_NOTICE_SITE, DF_TICK_SITE]
+    for site in df_sites:
+        require(eg1[site - BASE:site - BASE + 4] == eg0[site - BASE:site - BASE + 4], f'former daily folder site {site:#x} must be stock (i2)')
+    require(struct.unpack_from('<Q', eg1, DF_PAGE_PTR)[0] == DF_PAGE_STOCK == struct.unpack_from('<Q', eg0, DF_PAGE_PTR)[0] and
+            eg1[DF_CALLBACK:DF_CALLBACK + 8] == eg0[DF_CALLBACK:DF_CALLBACK + 8], 'Storage folder page and callbacks must be stock (i2)')
+    iv_hi = BASE + FS_GUI_END
     while iv_hi > iv_lo and not any(eg1[iv_hi - 4 - BASE:iv_hi - BASE]):
         iv_hi -= 4
-    require(iv_hi > iv_lo and df_lo - iv_hi < 16 and not any(eg1[iv_hi - BASE:df_lo - BASE]), 'daily folder code placement')
+    require(iv_hi > iv_lo, 'interval code placement')
     require(not any(eg1[draw - BASE + fmt + 80:iv_lo - BASE]) and min(iv_targets.values()) == iv_lo and
             not any(eg1[0x8A2F00:0x8A3000]), 'interval code placement, or the zero state is not zero')
     iv_rows = disasm(eg1[iv_lo - BASE:iv_hi - BASE], iv_lo)
@@ -826,13 +810,13 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
         if a0 != pm.NRAW_OK:
             reach = {int(o.split()[-1], 16) for x, m, o in cf_rows if a <= x < a + 0x60 and m == 'b'}
             require(a0 in reach, f'parameter page: {e0:#x} action never reaches stock {a0:#x}')
-    df = verify_daily_folder(eg0, eg1, df_lo)
+    require(not any(eg1[0x8A3890:0x8A4000]), 'i2: the former daily folder records area must be empty')
     ai = verify_auto_iso(eg0, eg1)
-    bc = verify_bank_carry(eg0, eg1, int(df['check'], 16))
+    bc = verify_bank_carry(eg0, eg1)
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
     return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), stop_budget_us=budget_us if precapture else None, changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
-                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, auto_iso=ai, bank_carry=bc, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
+                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), auto_iso=ai, bank_carry=bc, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
 
 
 # h5 (= camera-tested o2): ISO held with Auto ISO on: main dial -> Auto ISO maximum, sub dial (P / A) -> minimum shutter
@@ -964,35 +948,24 @@ def verify_auto_iso(eg0, eg1):
     return dict(entries={hex(k): hex(v) for k, v in entries.items()}, end=hex(hi), ids=sorted(map(hex, ids)))
 
 
-# h9: carrier padding follows the banks; date check after a shooting menu bank switch
+# h9 / i2: the custom frame's padding bytes follow the Custom Settings bank (bank copy loop's item copy call)
 BC_AREA = (0x89D000, 0x89FF00)
-BC_TABLE_AT = 0x89D400
+BC_TABLE_AT = 0x89D100
 BC_COPY_SITE, F_ITEM_COPY, F_SLOT_PTR = 0x410135C0, 0x410161F0, 0x410157E0
-BC_NOTICE_SITE, BC_NOTICE_STOCK = 0x408703B4, 0xF81D0FF6
-BC_SWITCHED = 0xA10002F22
-BC_TICK_SITE, BC_TICK_STOCK = 0x40407718, 0xF81E0FF4
-BC_TABLE = ((0x120B, 1), (0x1AC6, 3))
+BC_TABLE = ((0x1AC6, 3),)
 
 
-def verify_bank_carry(eg0, eg1, df_check):
-    """h9 checks, independent of the builder: both sites, code shape (stock copy first with the caller's arguments,
-    carry by the stock slot lookup only), calls, stores, constants, exit with the replayed instruction, the table."""
+def verify_bank_carry(eg0, eg1):
+    """Checks, independent of the builder: the site, code shape (stock copy first with the caller's arguments, carry by
+    the stock slot lookup only), calls, stores, no constants, the table, nothing else in the area."""
     w0 = struct.unpack_from('<I', eg0, BC_COPY_SITE - BASE)[0]
     require(w0 >> 26 == 0b100101 and _branch_target(w0, BC_COPY_SITE) == F_ITEM_COPY, 'stock item-copy call differs')
-    require(struct.unpack_from('<I', eg0, BC_NOTICE_SITE - BASE)[0] == BC_NOTICE_STOCK, 'stock notice handler entry differs')
     require(not any(eg0[BC_AREA[0]:BC_AREA[1]]), 'bank carry area not free in the stock image')
     w1 = struct.unpack_from('<I', eg1, BC_COPY_SITE - BASE)[0]
-    require(w1 >> 26 == 0b100101, 'bank carry: item-copy site is not a call (h9)')
+    require(w1 >> 26 == 0b100101, 'bank carry: item-copy site is not a call')
     copy = _branch_target(w1, BC_COPY_SITE)
-    w1 = struct.unpack_from('<I', eg1, BC_NOTICE_SITE - BASE)[0]
-    require(w1 >> 26 == 0b000101, 'bank carry: notice handler entry is not a branch')
-    notice = _branch_target(w1, BC_NOTICE_SITE)
-    require(struct.unpack_from('<I', eg0, BC_TICK_SITE - BASE)[0] == BC_TICK_STOCK, 'stock shooting-screen tick entry differs')
-    w1 = struct.unpack_from('<I', eg1, BC_TICK_SITE - BASE)[0]
-    require(w1 >> 26 == 0b000101, 'bank carry: shooting-screen tick entry is not a branch (i1)')
-    tick = _branch_target(w1, BC_TICK_SITE)
     lo, hi = BASE + BC_AREA[0], BASE + BC_TABLE_AT
-    require(copy == lo and lo < notice < tick < hi, 'bank carry: entries outside the block')
+    require(copy == lo, 'bank carry: entry outside the block')
     while hi > lo and not any(eg1[hi - 4 - BASE:hi - BASE]):
         hi -= 4
     rows = disasm(eg1[lo - BASE:hi - BASE], lo)
@@ -1003,196 +976,26 @@ def verify_bank_carry(eg0, eg1, df_check):
                       ('mov', 'w19, w0'), ('mov', 'w20, w1'), ('mov', 'w21, w2'), ('bl', hex(F_ITEM_COPY)), ('mov', 'w22, w0')],
             'bank carry: stock item copy first, with the caller\'s arguments (x0..x3 untouched)')
     rets = [a for a, m, o in rows if m == 'ret']
-    require(len(rets) == 2 and by[rets[0] - 16] == ('mov', 'w0, w22') and by[rets[1] - 12] == ('mov', 'w0, w20')
-            and rets[0] < notice < rets[1],
-            'bank carry: both wrappers return the stock result')
-    consts, calls, cur, exits = set(), [], None, []
+    require(len(rets) == 1 and rets[0] == hi - 4 and by[rets[0] - 16] == ('mov', 'w0, w22'), 'bank carry: returns the stock result')
+    calls = []
     for a, m, o in rows:
-        require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'bank carry code: {m} at {a:#x}')
+        require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc', 'movk'), f'bank carry code: {m} at {a:#x}')
         if m.startswith('st') and not re.search(r'\[sp(, #-?0x[0-9a-f]+)?\]!?$', o):
-            require((m, o) in (('strb', 'w9, [x8]'), ('strb', 'wzr, [x8]'), ('strb', 'w9, [x8], #0x1'),
-                               ('strb', 'w0, [x8, #0x4]'), ('strb', 'w9, [x8, #0x1]')) or
-                    (a > tick and m == 'strb' and re.fullmatch(r'(w9|wzr), \[x10, #0x[2-6]\]', o)),
-                    f'bank carry code: store {m} {o} at {a:#x}')
+            require((m, o) == ('strb', 'w9, [x8], #0x1'), f'bank carry code: store {m} {o} at {a:#x}')
         if m in ('b', 'bl') or m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
             tgt = int(o.split()[-1], 16)
             if m == 'bl' and not lo <= tgt < hi:
-                require(tgt in (F_ITEM_COPY, F_SLOT_PTR, df_check), f'bank carry code: call at {a:#x} to {tgt:#x}')
+                require(tgt in (F_ITEM_COPY, F_SLOT_PTR), f'bank carry code: call at {a:#x} to {tgt:#x}')
                 calls.append(tgt)
-            elif not lo <= tgt < hi:
-                require(m == 'b' and ((tgt == BC_NOTICE_SITE + 4 and by[a - 4] == ('str', 'x22, [sp, #-0x30]!')) or
-                                      (tgt == BC_TICK_SITE + 4 and by[a - 4] == ('str', 'x20, [sp, #-0x20]!') and
-                                       by[a - 8] == ('ldp', 'x0, x1, [sp], #0xa0'))),
-                        f'bank carry code: branch at {a:#x} to {tgt:#x}')
-                exits.append(tgt)
-        if m == 'mov' and re.match(r'x\d+, #', o):
-            cur = int(o.split('#')[1], 16)
-        elif m == 'movk' and re.match(r'x\d+, #', o) and cur is not None:
-            parts = o.split('#')
-            cur |= int(parts[1].split(',')[0], 16) << int(parts[2])
-            if '#48' in o:
-                consts.add(cur)
+            else:
+                require(lo <= tgt < hi, f'bank carry code: branch at {a:#x} to {tgt:#x}')
         if m == 'adr':
             require(int(o.split()[-1], 16) == BASE + BC_TABLE_AT, f'bank carry code: adr at {a:#x}')
-    require(calls == [F_ITEM_COPY, F_SLOT_PTR, F_SLOT_PTR, df_check, df_check], f'bank carry calls {[hex(c) for c in calls]}')
-    require(sorted(exits) == sorted([BC_NOTICE_SITE + 4, BC_TICK_SITE + 4]), 'bank carry: one way back into each stock routine')
-    require(by[tick] == ('stp', 'x0, x1, [sp, #-0xa0]!') and by[tick + 0x24] == ('str', 'x30, [sp, #0x90]'),
-            'bank carry: the tick wrapper saves x0..x17 / x30')
-    extra = consts - {BC_SWITCHED}
-    require(len(extra) == 1, f'bank carry addresses {sorted(map(hex, consts))}')
-    on = extra.pop() - 0xA0F800000 + 0x40200000 - BASE          # the RW alias of the row's ON text
-    require(eg1[on:on + 16] == b'ON'.ljust(16, b'\0') and eg1[on - 16:on] == b'OFF'.ljust(16, b'\0') and 0x8A3000 <= on < 0x8A4000,
-            'bank carry: the readout writes the daily folder row\'s ON text only')
-    require(('cmp', 'w23, #0x600') in by.values() and ('and', 'w23, w21, #0xffffff') in by.values(),
-            'bank carry: folder name (0x2000600) detection')
-    require(('mov', 'w12, #0x600') in by.values() and ('movk', 'w12, #0x200, lsl #16') in by.values(),
-            'bank carry: notice must carry the folder name')
+    require(calls == [F_ITEM_COPY, F_SLOT_PTR, F_SLOT_PTR], f'bank carry calls {[hex(c) for c in calls]}')
     table = b''.join(struct.pack('<2I', i, n) for i, n in BC_TABLE) + bytes(8)
     require(eg1[BC_TABLE_AT:BC_TABLE_AT + len(table)] == table, 'bank carry table')
     require(not any(eg1[hi - BASE:BC_TABLE_AT]) and not any(eg1[BC_TABLE_AT + len(table):BC_AREA[1]]), 'bank carry area: other bytes')
-    require(not any(eg1[0x8A2F22:0x8A2F23]), 'bank carry: switch flag not zero at boot')
-    return dict(copy=hex(copy), notice=hex(notice), tick=hex(tick), end=hex(hi), table=[dict(item=hex(i), bytes=n) for i, n in BC_TABLE])
-
-
-def verify_daily_folder(eg0, eg1, df_lo):
-    """g0 checks, independent of the builder: code shape, calls, constants, stores, data, page / rows / table / callback."""
-    df_hi = BASE + FS_GUI_END
-    while df_hi > df_lo and not any(eg1[df_hi - 4 - BASE:df_hi - BASE]):
-        df_hi -= 4
-    rows = disasm(eg1[df_lo - BASE:df_hi - BASE], df_lo)
-    require(len(rows) == (df_hi - df_lo) // 4, 'daily folder code does not decode')
-    by = {a: (m, o) for a, m, o in rows}
-    calls = {F_DATETIME, F_GET_BYTES, F_SET_BYTES, F_STORAGE_REFRESH, F_CLOCK_SET, DF_REFRESH_STOCK,
-             pm.F_CHILD, pm.F_SET_TEXT, pm.F_SET_CONTENT, F_REDRAW}
-    exits = {DF_MOUNT_BACK, DF_MOUNT_B + 4, DF_MOUNT_C + 4, DF_MOUNT_C_TAKEN}
-    seen_calls, consts, cur, adrs = set(), set(), None, set()
-    for a, m, o in rows:
-        require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'daily folder code: {m} at {a:#x}')
-        if m in ('b', 'bl') or m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
-            tgt = int(o.split()[-1], 16)
-            require(df_lo <= tgt < df_hi or tgt in calls or (m == 'b' and tgt in exits),
-                    f'daily folder code: branch at {a:#x} to {tgt:#x}')
-            if tgt in calls:
-                seen_calls.add(tgt)
-        if m == 'adr':
-            adrs.add(int(o.split()[-1], 16))
-        if m == 'mov' and re.match(r'x\d+, #', o):
-            cur = int(o.split('#')[1], 16)
-        elif m == 'movk' and re.match(r'x\d+, #', o) and cur is not None:
-            parts = o.split('#')
-            cur |= int(parts[1].split(',')[0], 16) << int(parts[2])
-            if '#48' in o:
-                consts.add(cur)
-                cur = None
-        if m.startswith('st') and 'sp' not in o:
-            require(m == 'strb' and (re.fullmatch(r'(w9|wzr), \[x8\]', o) or o in ('w0, [x8, #0x4]', 'w0, [x8, #0x5]')),
-                    f'daily folder code: store {m} {o} at {a:#x}')
-    require(seen_calls == calls, f'daily folder code: calls {sorted(hex(c) for c in seen_calls)}')
-    require(consts == {DF_RAM, DF_FILE, DF_PENDING, DF_DONE}, f'daily folder code: addresses {[hex(c) for c in consts]}')
-    require(not any(eg1[0x8A2F20:0x8A2F28]), 'daily folder: pending / done / status bytes not zero at boot')
-    require(eg1[DF_FILE - BASE:DF_FILE - BASE + 23] == b'DcfRecordControlInfo.c\0', 'daily folder: source-name argument')
-    at = 0x3ED462C + (0xA03D5C028 - 0xA03D5BFFC)
-    require(eg0[at:at + 4] == b'\x01\0\0\0' and eg1[at:at + 4] == b'\x01\0\0\0', 'daily folder: switch padding default')
-    # mount entries: the shared check, then each site's replayed instruction and way back
-    def at(k, base):
-        return by[base + 4 * k]
-    def target(site):
-        w = struct.unpack_from('<I', eg1, site - BASE)[0]
-        d = w & 0x3FFFFFF
-        return site + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
-    ea, eb, ec = target(DF_MOUNT_SITE), target(DF_MOUNT_B), target(DF_MOUNT_C)
-    require(ea == df_lo, 'daily folder: code starts with the card-mount entry')
-    mc = int(at(0, ea)[1], 16)
-    require(at(0, ea)[0] == 'bl' and at(1, ea) == ('b', hex(DF_MOUNT_BACK)), 'daily folder: mount entry A')
-    require(at(0, eb) == ('bl', hex(mc)) and at(1, eb) == ('ldr', 'w0, [sp, #0x24]') and at(2, eb) == ('b', hex(DF_MOUNT_B + 4)),
-            'daily folder: mount entry B (replayed ldr)')
-    c1 = at(1, ec)
-    require(at(0, ec) == ('bl', hex(mc)) and c1[0] == 'cbnz' and c1[1].startswith('w21, ') and at(2, ec) == ('b', hex(DF_MOUNT_C + 4))
-            and by[int(c1[1].split()[-1], 16)] == ('b', hex(DF_MOUNT_C_TAKEN)), 'daily folder: mount entry C (replayed cbnz w21)')
-    # h8: first mount since power-on only: done byte tested, set, then the h7 check
-    g = [at(k, mc) for k in range(9)]
-    gv = int(g[0][1].split('#')[1], 16) | sum(int(g[k][1].split('#')[1].split(',')[0], 16) << int(g[k][1].split('#')[2]) for k in (1, 2, 3))
-    require(g[0][0] == 'mov' and g[0][1].startswith('x8, #') and all(g[k][0] == 'movk' and g[k][1].startswith('x8, #') for k in (1, 2, 3))
-            and gv == DF_DONE and g[4] == ('ldrb', 'w9, [x8]') and g[5] == ('cbz', f'w9, {hex(mc + 28)}') and g[6] == ('ret', '')
-            and g[7] == ('mov', 'w9, #0x1') and g[8] == ('strb', 'w9, [x8]'), 'daily folder: mount check runs on the first mount only (done byte)')
-    mc += 36
-    m0 = [at(k, mc) for k in range(12)]
-    require(m0[0] == ('stp', 'x29, x30, [sp, #-0x10]!') and m0[1][0] == 'bl' and m0[6] == ('strb', 'w0, [x8, #0x4]') and
-            m0[7] == ('cmp', 'w0, #0x2') and m0[8][0] == 'b.ne' and m0[9] == ('mov', 'w9, #0x1') and
-            m0[10] == ('strb', 'w9, [x8]') and m0[11] == ('ldp', 'x29, x30, [sp], #0x10'),
-            'daily folder: mount check (status byte, pending flag on "clock not set")')
-    chk = int(m0[1][1], 16)
-    require(by[chk] == ('stp', 'x19, x30, [sp, #-0x40]!'), 'daily folder: df_check entry')
-    # df_clock: stock clock-set handler first, x0 kept, pending flag cleared before the check
-    w = struct.unpack_from('<I', eg1, DF_CLOCK_SITE - BASE)[0]
-    d = w & 0x3FFFFFF
-    c0 = DF_CLOCK_SITE + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
-    cl = [at(k, c0) for k in range(17)]
-    require(cl[0] == ('stp', 'x29, x30, [sp, #-0x20]!') and cl[1] == ('bl', hex(F_CLOCK_SET)) and cl[2] == ('str', 'x0, [sp, #0x10]')
-            and cl[7] == ('ldrb', 'w9, [x8]') and cl[8][0] == 'cbz' and cl[9] == ('strb', 'wzr, [x8]')
-            and cl[10] == ('str', 'x8, [sp, #0x18]') and cl[11] == ('bl', hex(chk)) and cl[12] == ('ldr', 'x8, [sp, #0x18]')
-            and cl[13] == ('strb', 'w0, [x8, #0x5]') and cl[14] == ('ldr', 'x0, [sp, #0x10]')
-            and cl[15] == ('ldp', 'x29, x30, [sp], #0x20') and cl[16] == ('ret', ''), 'daily folder: df_clock shape')
-    tails = sorted(int(o.split()[-1], 16) for a, m, o in rows if m == 'b' and int(o.split()[-1], 16) in exits)
-    require(tails == sorted(exits), 'daily folder: one way back per card-mount site')
-    ids = [int(by[a + 4][1].split('#')[1].split(',')[0], 16) << 16 | int(o.split('#')[1], 16)
-           for a, m, o in rows if m == 'mov' and o.startswith('w0, #') and a + 4 in by and by[a + 4][0] == 'movk']
-    require(ids and set(ids) == {DF_NAME_ID}, 'daily folder: item ids')
-    for c in (F_GET_BYTES, F_SET_BYTES):
-        k = [a for a, m, o in rows if m == 'bl' and int(o.split()[-1], 16) == c]
-        require(len(k) == 1 and (by[k[0] - 4][1] in ('w4, #0x0', 'w3, #0x1') or
-                                 (by[k[0] - 4] == ('mov', 'w19, #0x4') and by[k[0] - 8][1] == 'w4, #0x0')), f'daily folder: call {c:#x}')
-    rf = [a for a, m, o in rows if m == 'bl' and int(o.split()[-1], 16) == F_STORAGE_REFRESH]
-    require(len(rf) == 1 and by[rf[0] - 4] == ('mov', 'w0, #0x10') and by[rf[0] - 8][1].split()[-1] == hex(F_SET_BYTES) and
-            by[rf[0] + 4] == ('mov', 'w19, #0x6'), 'daily folder: name set, storage name cache refreshed (0x10), status 6 '
-            '(i1: rename only, no new-folder step)')
-    codes = [int(o.split('#')[1], 16) for a, m, o in rows if m == 'mov' and o.startswith('w19, #')]
-    require(codes == [1, 2, 3, 4, 5, 6], f'daily folder: status codes {codes}')
-    # data: month names and ON / OFF texts
-    require(len(adrs) == 2, 'daily folder: data references')
-    mo, tx = sorted(adrs)
-    require(eg1[mo - BASE:mo - BASE + 48] == DF_MONTHS.ljust(48, b'\0') and tx == mo + 48 and
-            eg1[tx - BASE:tx - BASE + 32] == b'OFF'.ljust(16, b'\0') + b'ON'.ljust(16, b'\0'), 'daily folder: data')
-    require(0x8A3000 <= mo - BASE < 0x8A4000, 'daily folder data outside the records area')
-    # page: copy of the stock record, four rows, the new row's table
-    page = struct.unpack_from('<Q', eg1, DF_PAGE_PTR)[0]
-    require(struct.unpack_from('<Q', eg0, DF_PAGE_PTR)[0] == DF_PAGE_STOCK and 0x8A3000 <= page - BASE < 0x8A4000, 'state 0x1E page')
-    p0 = DF_PAGE_STOCK - 0xA02808000 + 0x4B13000
-    old_page, new_page = eg0[p0:p0 + 0x50], eg1[page - BASE:page - BASE + 0x50]
-    require(old_page[:0x10] == new_page[:0x10] and old_page[0x22:] == new_page[0x22:] and
-            struct.unpack_from('<H', old_page, 0x20)[0] == 3 and struct.unpack_from('<H', new_page, 0x20)[0] == 4, 'page record')
-    r0, e0 = struct.unpack_from('<2Q', old_page, 0x10)
-    r1, e1 = struct.unpack_from('<2Q', new_page, 0x10)
-    require(eg1[r1 - BASE:r1 - BASE + 132] == eg0[r0 - BASE:r0 - BASE + 132], 'stock rows copied')
-    row = struct.unpack_from('<11I', eg1, r1 - BASE + 132)
-    first = struct.unpack_from('<11I', eg0, r0 - BASE)
-    require(row[1:7] == (0xFFFF, 0xFFFF, 0, 0x101009, 0xFFFF, DF_ITEM) and row[7:] == first[7:], 'new row')
-    table_en = struct.unpack_from('<Q', eg1, 0x311C5A0 + 8)[0] - BASE
-    blob_en = struct.unpack_from('<Q', eg1, 0x387AF58 + 8)[0] - BASE
-    s0, s1 = struct.unpack_from('<2i', eg1, table_en + 4 * row[0])
-    require(eg1[blob_en + s0:blob_en + s1].decode('utf-16le') == 'Name folders by date', 'new row label')
-    require(eg1[e1 - BASE:e1 - BASE + 24] == eg0[e0 - BASE:e0 - BASE + 24], 'stock transition pointers')
-    tbl = struct.unpack_from('<Q', eg1, e1 - BASE + 24)[0]
-    src = struct.unpack_from('<Q', eg0, e0 - BASE + 16)[0]
-    toggle, changed = None, []
-    for j in range(16):
-        n_ = struct.unpack_from('<4Q', eg1, tbl - BASE + 32 * j)
-        o_ = struct.unpack_from('<4Q', eg0, src - BASE + 32 * j)
-        if n_ != o_:
-            require((n_[0], n_[2]) == (o_[0], o_[2]) and o_[3] == 0x22 and n_[3] == 0x68C, f'new row table: {o_[0]:#x}')
-            toggle = toggle or n_[1]
-            require(n_[1] == toggle, 'new row table: one action')
-            changed.append(o_[0])
-    require(o_[0] == 0x3BB and changed == [0x286, 0x28B, 0x29F, 0x2AE], 'new row table: OK events')
-    require(df_lo <= toggle < df_hi and by[toggle] == ('stp', 'x19, x30, [sp, #-0x10]!') and by[toggle + 4] == ('ldr', 'x19, [x0]'),
-            'toggle action')
-    refresh = struct.unpack_from('<Q', eg1, DF_CALLBACK)[0]
-    require(struct.unpack_from('<Q', eg0, DF_CALLBACK)[0] == DF_REFRESH_STOCK and df_lo <= refresh < df_hi and
-            by[refresh] == ('stp', 'x19, x30, [sp, #-0x20]!') and by[refresh + 12] == ('bl', hex(DF_REFRESH_STOCK)) and
-            ('bl', hex(refresh)) in [by[toggle + 4 * k] for k in range(16)] and
-            ('b', hex(F_REDRAW)) in [by[toggle + 4 * k] for k in range(16)], 'refresh wrapper: stock refresh first; the toggle calls it, then the stock redraw')
-    return dict(code=hex(df_lo), end=hex(df_hi), page=hex(page), toggle=hex(toggle), refresh=hex(refresh), check=hex(chk))
-
+    return dict(copy=hex(copy), end=hex(hi), table=[dict(item=hex(i), bytes=n) for i, n in BC_TABLE])
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)

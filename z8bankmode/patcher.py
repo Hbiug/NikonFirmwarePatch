@@ -1425,8 +1425,7 @@ def strings(context):
     ids = context.add('bank-store', [list(ENGLISH) for _ in range(36)])
     fs = context.add('focus-end', [list(FS_ENGLISH) for _ in range(36)])
     cf = context.add('grid-frame', [list(CF_ENGLISH) for _ in range(36)])
-    df = context.add('daily-folder', [list(DF_ENGLISH) for _ in range(36)])
-    return dict(df_label_id=df[0], cf_title_id=cf[0], cf_row_ids=tuple(cf[1:4]), label_id=ids[0], option_ids=ids[1:1 + N_OPTIONS], fs_set_id=fs[0], fs_clear_id=fs[1],
+    return dict(cf_title_id=cf[0], cf_row_ids=tuple(cf[1:4]), label_id=ids[0], option_ids=ids[1:1 + N_OPTIONS], fs_set_id=fs[0], fs_clear_id=fs[1],
                 sl_top_id=fs[2], sl_empty_id=fs[3], fs_end_ids=(fs[4], fs[1]), fs_current_id=fs[5])
 
 
@@ -1833,10 +1832,9 @@ def build_main(eg, strings_context):
     cf_where = custom_frame(img, ids, blk.labels, cs, int(fs_where['gui_end'], 16))
     cf_code = int(cf_where['code']['at'], 16) + cf_where['code']['bytes'] - BASE
     iv_where = fast_interval(img, cs, cf_code)
-    df_where = daily_folder(img, ids, cs, int(iv_where['end'], 16) - BASE, int(cf_where['end'], 16) - BASE)
     ai_where = auto_iso(img, cs)
-    bc_where = bank_carry(img, cs, df_where['code'].pop('labels_raw'), int(df_where['data'], 16))
-    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, daily_folder=df_where, auto_iso=ai_where, bank_carry=bc_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
+    bc_where = bank_carry(img, cs)
+    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, auto_iso=ai_where, bank_carry=bc_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
                                                           text=hex(blk.labels['sl_text'])),
                      focus_end=dict(fs_where, end_bytes=[hex(FS_END0 + REL_SLOT_STEP * k) for k in range(4)],
                                                      frame_site=hex(FS_FRAME_SITE), start_site=hex(FS_START_SITE),
@@ -2484,349 +2482,23 @@ def fast_interval(img, cs, code_at):
                 edits=[dict(site=hex(s), text=t) for s, _, _, t, _ in IV_WORDS], end=hex(va(code_at) + len(code_bytes)))
 
 
-# ---- g0: one folder per day ---------------------------------------------------------------------------------------
-# Photo shooting menu > Storage folder (state 0x1E: Rename / Select folder by number / Select folder from list) gains a
-# fourth row "Name folders by date" (OK toggles ON / OFF).  With it on, the first shot of a new day makes the next free
-# folder number with the five-character name MMMDD (e.g. 101NOV28; DCF folder names are three digits 100..999 + five
-# characters, so a fully numeric name such as 26_11_28 is not possible).  The stock still-release folder check
-# 0x4086A0CC(count, &flags) ("is there room for count files in the current folder", followed by the stock automatic
-# next-folder step when there is not) turned out NOT to be on the normal shot path (h6, camera report + emulator trace:
-# a shot goes 0x40F85C30 -> 0x40F82730 -> 0x40866260 "create the next file" without it).  h6 hooks the entry of the
-# capture file-creation wrapper 0x40F82730 instead (called before each file of a shot is created); df_file runs the
-# date check, then the stock wrapper (its first instruction `sub sp, sp, #0x40` replayed).  When the switch is on, the camera clock is set and today's MMMDD differs from the folder name setting (item 0x2000600, the name new
-# folders get, also set by Rename and by Select folder from list), it stores MMMDD in that item (stock set-bytes API, as
-# Rename does) and runs the stock "new folder" step 0x4086A048 / 0x40869F64(0) that the interval timer's "Starting storage
-# folder > New folder" uses (next free number; the folder itself is created by the stock code when the first file is
-# written).  The date check compares with the name, so nothing else is stored; 999 folders: no change (stock limit).
-DF_ENGLISH = ('Name folders by date',)
-DF_RAM = 0xA03D5C029                          # padding byte 1 of one-byte item WbMovieSameStill (live movie block): bit 0
-DF_ITEM_DEFAULT_OFF = pm.MOVIE_DEFAULTS + (0xA03D5C028 - pm.MOVIE_BLOCK)   # (the toolkit's ProRes choice, not combined)
-DF_ITEM = 0x35BC                              # row item: unused id (pm.ITEM_OPTION0 range, the last free one)
-DF_STATE = 0x1E
-DF_STATE_STOCK = (0xA028E68A0, 0xA028CC610)  # stock callbacks and page record pointers of state 0x1E
-DF_PAGE = 0xA028CC610 - 0xA02808000 + 0x4B13000
-DF_CALLBACKS = 0xA028E68A0 - 0xA02808000 + 0x4B13000
-DF_REFRESH_STOCK = 0x40602C94                 # callback 4: shows the folder name and number in the first two rows
-DF_COUNT, DF_ROW_ITEMS = 3, (0x2AC7, 0x298E, 0x2990)
-DF_TABLE_LEN = 16                             # entries of the "Select folder from list" table (last: event 0x3BB)
-DF_OK_EVENTS, DF_LIST_STATE, DF_STAY = [0x286, 0x28B, 0x29F, 0x2AE], 0x22, 0x68C
-DF_TEXT_SLOT = 2                              # the stock refresh uses text slots 0 and 1 on this page
-DF_OLD_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)   # g0..h5 hooks (bl 0x4086A0CC): stock again since h6
-DF_FILE_SITE, DF_FILE_STOCK = 0x40F82730, 0xD10103FF   # h6 hook (file-creation wrapper entry): stock again in h7
-# h7: the check runs when the card has been mounted and, if the clock was not set yet at that moment, when the clock
-# is set.  The storage code mounts / scans a card (0x40865B18) on three paths, each under the storage lock
-# 0xA048229F0; the first instruction after each unlock branches to a small entry that runs the check and replays it:
-#   A 0x4086405C `b 0x408642D8` (storage loop 0x40863F28, one card case)
-#   B 0x408641D4 `ldr w0, [sp, #0x24]` (storage loop, another card case; runs at power-on in the emulator)
-#   C 0x4086AADC `cbnz w21, 0x4086AAF8` (0x4086A8F4, called from the loop; runs at power-on in the emulator)
-# Clock-set message (type 3) 0x40CC85F0 tail-calls 0x40CC8040 at 0x40CC8610 -> df_clock (stock call, then the pending
-# check).  Pending flag: zero-gap RAM (0 at boot).  h8: only the FIRST mount after power-on runs the check (done byte
-# next to the pending flag, also 0 at boot): a card inserted later never renames the shared folder name, so a write
-# still going to the other slot can never see the name change.
-DF_MOUNT_SITE, DF_MOUNT_STOCK, DF_MOUNT_BACK = 0x4086405C, 0x1400009F, 0x408642D8
-DF_MOUNT_B, DF_MOUNT_B_STOCK = 0x408641D4, 0xB94027E0
-DF_MOUNT_C, DF_MOUNT_C_STOCK, DF_MOUNT_C_TAKEN = 0x4086AADC, 0x350000F5, 0x4086AAF8
-DF_CLOCK_SITE, DF_CLOCK_STOCK, F_CLOCK_SET = 0x40CC8610, 0x17FFFE8C, 0x40CC8040
-DF_PENDING = 0xA10002F20
-DF_DONE = DF_PENDING + 1                      # 1 once a mount has run the check (first mount after power-on)
-# i1: df_check returns a status; the three startup checks keep theirs in the zero gap (0 = did not run) and the row
-# shows them after ON as three digits: card mount, clock set, first shooting-screen tick (temporary readout)
-DF_ST_OFF, DF_ST_CLOCK, DF_ST_DATE, DF_ST_READ, DF_ST_SAME, DF_ST_RENAMED = 1, 2, 3, 4, 5, 6
-DF_GUI_DONE = DF_PENDING + 3                  # 1 once the shooting-screen tick has run the check (clock set)
-DF_DIAG_MOUNT, DF_DIAG_CLOCK, DF_DIAG_GUI = DF_PENDING + 4, DF_PENDING + 5, DF_PENDING + 6
-F_ROOM, F_CAN_NEW, F_NEW_FOLDER = 0x4086A0CC, 0x4086A048, 0x40869F64
-F_STORAGE_REFRESH, DF_REFRESH_NAME = 0x408643D4, 0x10   # locked storage-settings refresh; flag 0x10: folder name cache
-F_DATETIME = 0x40CC7B64                        # (NULL, out) -> 1 clock set; out: u16 year, u8 month 1..12, u8 day 1..31, ...
-F_GET_BYTES, F_SET_BYTES = 0x41012D68, 0x4101320C   # (id, buf, size, file, line) -> 0 ok ; (id, buf, size, 1) -> 0 ok
-ID_FOLDER_NAME = 0x2000600                    # 6 bytes: five characters + NUL
-DF_FILE = 0x44187502                          # "DcfRecordControlInfo.c": the storage code's own source-name argument
-DF_MONTHS = b'JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC'
-DF_TEXT = (b'OFF', b'ON')
-
-
-def df_code(cs, at, data_at):
-    b = Block(at)
-    b.labels['months'] = data_at
-    b.labels['texts'] = data_at + 48
-    # card mounted (storage task, storage lock released): the check, then each site's replayed instruction
-    b.label('df_mount')                       # A: `b 0x408642D8`
-    b.bl('df_mount_check')
-    b.b(DF_MOUNT_BACK)
-    b.label('df_mount_b')                     # B: `ldr w0, [sp, #0x24]` (sp unchanged here)
-    b.bl('df_mount_check')
-    _r(b, DF_MOUNT_B_STOCK, 'ldr w0, [sp, #0x24]')
-    b.b(DF_MOUNT_B + 4)
-    b.label('df_mount_c')                     # C: `cbnz w21, 0x4086AAF8`
-    b.bl('df_mount_check')
-    b.cbnz_w(21, 'dm_c_taken')
-    b.b(DF_MOUNT_C + 4)
-    b.label('dm_c_taken')
-    b.b(DF_MOUNT_C_TAKEN)
-    b.label('df_mount_check')                 # first mount since power-on only: the check; clock not set -> pending
-    b.mov_x64(8, DF_DONE)
-    b.ldrb_w(9, 8)
-    b.cbz_w(9, 'dm_first')
-    b.ret()
-    b.label('dm_first')
-    b.mov_w(9, 1)
-    b.strb_w(9, 8)
-    b.stp_pre(29, 30, -0x10)
-    b.bl('df_check')
-    b.mov_x64(8, DF_PENDING)
-    b.strb_w(0, 8, DF_DIAG_MOUNT - DF_PENDING)   # i1: status of the card-mount check (row readout)
-    b.cmp_wi(0, DF_ST_CLOCK)
-    b.b_cond('ne', 'dm_done')
-    b.mov_w(9, 1)
-    b.strb_w(9, 8)
-    b.label('dm_done')
-    b.ldp_post(29, 30, 0x10)
-    b.ret()
-    # df_clock: clock-set message: the stock handler, then the check if one is pending (x0 = stock result kept)
-    b.label('df_clock')
-    b.stp_pre(29, 30, -0x20)
-    b.bl(F_CLOCK_SET)
-    b.str_x(0, 31, 0x10)
-    b.mov_x64(8, DF_PENDING)
-    b.ldrb_w(9, 8)
-    b.cbz_w(9, 'dc_out')
-    b.strb_w(31, 8)
-    b.str_x(8, 31, 0x18)
-    b.bl('df_check')
-    b.ldr_x(8, 31, 0x18)
-    b.strb_w(0, 8, DF_DIAG_CLOCK - DF_PENDING)   # i1: status of the clock-set check
-    b.label('dc_out')
-    b.ldr_x(0, 31, 0x10)
-    b.ldp_post(29, 30, 0x20)
-    b.ret()
-    # df_check: switch on, clock set, today's MMMDD differs from the folder name -> name MMMDD + stock new-folder step
-    b.label('df_check')                       # -> w0 = DF_ST_* status (DF_ST_CLOCK: try again later)
-    b.stp_pre(19, 30, -0x40)
-    b.stp(20, 21, 0x10)
-    b.mov_w(19, DF_ST_OFF)
-    b.mov_x64(8, DF_RAM)
-    b.ldrb_w(8, 8)
-    b.tbz_w(8, 0, 'dp_done')
-    b.stp(31, 31, 0x20)                       # date record (10 bytes) at sp+0x20
-    b.mov_w(19, DF_ST_CLOCK)
-    b.mov_w(0, 0)
-    b.add_xi(1, 31, 0x20)
-    b.bl(F_DATETIME)
-    b.tbz_w(0, 0, 'dp_done')                  # clock not set
-    b.mov_w(19, DF_ST_DATE)
-    b.ldrb_w(9, 31, 0x22)                     # month 1..12
-    b.subs_wi(9, 9, 1)
-    b.cmp_wi(9, 11)
-    b.b_cond('hi', 'dp_done')
-    b.ldrb_w(10, 31, 0x23)                    # day 1..31
-    b.cbz_w(10, 'dp_done')
-    b.cmp_wi(10, 31)
-    b.b_cond('hi', 'dp_done')
-    _r(b, 0x0B09052C, 'add w12, w9, w9, lsl #1')
-    b.adr(11, 'months')
-    b.add_x(11, 11, 12)
-    for k in range(3):
-        b.ldrb_w(13, 11, k)
-        b.strb_w(13, 31, 0x30 + k)
-    b.mov_w(15, 10)
-    _r(b, 0x1ACF094E, 'udiv w14, w10, w15')
-    _r(b, 0x1B0FA9D0, 'msub w16, w14, w15, w10')
-    _add_wi(b, 14, 14, 0x30)
-    _add_wi(b, 16, 16, 0x30)
-    b.strb_w(14, 31, 0x33)
-    b.strb_w(16, 31, 0x34)
-    b.strb_w(31, 31, 0x35)                    # today's name MMMDD + NUL at sp+0x30
-    b.str_x(31, 31, 0x38)
-    _load_id(b, 0, ID_FOLDER_NAME)
-    b.add_xi(1, 31, 0x38)
-    b.mov_w(2, 6)
-    b.mov_x64(3, DF_FILE)
-    b.mov_w(4, 0)
-    b.mov_w(19, DF_ST_READ)
-    b.bl(F_GET_BYTES)                         # the folder name setting at sp+0x38
-    b.cbnz_w(0, 'dp_done')
-    b.mov_w(19, DF_ST_SAME)
-    b.ldr_w(9, 31, 0x30)
-    b.ldr_w(10, 31, 0x38)
-    b.cmp_w(9, 10)
-    b.b_cond('ne', 'dp_new')
-    b.ldrb_w(9, 31, 0x34)
-    b.ldrb_w(10, 31, 0x3C)
-    b.cmp_w(9, 10)
-    b.b_cond('eq', 'dp_done')
-    b.label('dp_new')                         # i1: rename only, as the stock Rename (the folder number is kept)
-    _load_id(b, 0, ID_FOLDER_NAME)
-    b.add_xi(1, 31, 0x30)
-    b.mov_w(2, 6)
-    b.mov_w(3, 1)
-    b.bl(F_SET_BYTES)                         # the folder name MMMDD
-    b.mov_w(0, DF_REFRESH_NAME)               # h6: storage's name cache now
-    b.bl(F_STORAGE_REFRESH)
-    b.mov_w(19, DF_ST_RENAMED)
-    b.label('dp_done')
-    b.mov_wr(0, 19)
-    b.ldp(20, 21, 0x10)
-    b.ldp_post(19, 30, 0x40)
-    b.ret()
-    # df_toggle(context): OK on the row: flip the switch, our text, then the stock page redraw (as cf_ok does)
-    b.label('df_toggle')
-    b.stp_pre(19, 30, -0x10)
-    b.ldr_x(19, 0)                            # the action's context holds the state record
-    b.mov_x64(8, DF_RAM)
-    b.ldrb_w(9, 8)
-    b.raw(0x52000129)                         # eor w9, w9, #1
-    b.strb_w(9, 8)
-    b.mov_x(0, 19)
-    b.bl('df_refresh')
-    b.mov_x(0, 19)
-    b.ldp_post(19, 30, 0x10)
-    b.b(F_REDRAW)
-    # df_refresh(context): stock refresh, then ON / OFF at the right of our row
-    b.label('df_refresh')
-    b.stp_pre(19, 30, -0x20)
-    b.str_x(20, 31, 0x10)
-    b.mov_x(19, 0)
-    b.bl(DF_REFRESH_STOCK)
-    b.mov_x(20, 0)
-    b.cbz_x(19, 'dr_done')
-    b.mov_x(0, 19)
-    b.mov_w(1, DF_ITEM)
-    b.mov_w(2, pm.VALUE_CHILD)
-    b.bl(pm.F_CHILD)
-    b.cbz_x(0, 'dr_done')
-    b.mov_x(19, 0)
-    b.mov_x64(8, DF_RAM)
-    b.ldrb_w(8, 8)
-    _and1(b, 8, 8)
-    b.adr(9, 'texts')
-    b.add_x(0, 9, 8, lsl=4)
-    b.mov_w(1, DF_TEXT_SLOT)
-    b.mov_w(2, pm.TEXT_STYLE)
-    b.bl(pm.F_SET_TEXT)
-    b.mov_x(0, 19)
-    b.mov_w(1, DF_TEXT_SLOT)
-    b.bl(pm.F_SET_CONTENT)
-    b.label('dr_done')
-    b.mov_x(0, 20)
-    b.ldr_x(20, 31, 0x10)
-    b.ldp_post(19, 30, 0x20)
-    b.ret()
-    listing = b.listing(cs)
-    for index, text in getattr(b, 'expect', {}).items():
-        if _norm(listing[index][2]) != _norm(text):
-            raise ValueError(f'daily folder raw word {index}: {listing[index][2]!r} != {text!r}')
-    return b, b.bytes(), listing
-
-
-def daily_folder(img, ids, cs, code_at, rec_at):
-    """g0: "Name folders by date" (see DF_* above).  Code in the executable GUI area after the interval code (below
-    FS_GUI_LIMIT); rows, tables, page record and texts in the text gap after the custom frame records (below CF_LIMIT)."""
-    require(img.old[DF_ITEM_DEFAULT_OFF:DF_ITEM_DEFAULT_OFF + 4] == b'\x01\0\0\0', 'stock defaults: switch item padding is not zero')
-    code_at = (code_at + 15) & ~15
-    rec_at = (rec_at + 15) & ~15
-    data_at = rec_at
-    data = DF_MONTHS.ljust(48, b'\0') + b''.join(t.ljust(TEXT_SLOT_BYTES, b'\0') for t in DF_TEXT)
-    code, code_bytes, listing = df_code(cs, va(code_at), va(data_at))
-    if code_at + len(code_bytes) > FS_GUI_LIMIT:
-        raise ValueError('GUI area too small for the daily folder code')
-    at = data_at + len(data)
-    # page: stock three rows + ours
-    page = bytearray(img.old[DF_PAGE:DF_PAGE + 0x50])
-    p_rows, p_evptr = struct.unpack_from('<2Q', page, 0x10)
-    if struct.unpack_from('<H', page, 0x20)[0] != DF_COUNT:
-        raise ValueError('stock Storage folder page record differs')
-    rows = [struct.unpack_from('<11I', img.old, p_rows - BASE + 44 * k) for k in range(DF_COUNT)]
-    if tuple(r[6] for r in rows) != DF_ROW_ITEMS or rows[0][:6] != (0x15B, 0xFFFF, 0xFFFF, 0, 0x10104D, 0) or \
-            rows[2][4] != 0x101040:
-        raise ValueError('stock Storage folder rows differ')
-    ptrs = struct.unpack_from(f'<{DF_COUNT}Q', img.old, p_evptr - BASE)
-    hits = []
-
-    def ok(e, a, g, t):
-        if t == DF_LIST_STATE:
-            hits.append(e)
-            return e, code.labels['df_toggle'], g, DF_STAY
-        return e, a, g, t
-    table = pm.events(img, ptrs[2] - BASE, DF_TABLE_LEN, ok)
-    if hits != DF_OK_EVENTS:
-        raise ValueError(f'unexpected transitions of the "Select folder from list" row: {hits}')
-    new_row = (ids['df_label_id'], 0xFFFF, 0xFFFF, 0, FS_VALUE_ROW, 0xFFFF, DF_ITEM) + rows[0][7:]
-    rows_at = at; at += 44 * (DF_COUNT + 1)
-    at = (at + 7) & ~7
-    table_at = at; at += len(table)
-    evptr_at = at; at += 8 * (DF_COUNT + 1)
-    page_at = at; at += 0x50
-    if at > CF_LIMIT:
-        raise ValueError('text gap area too small for the daily folder records')
-    img.put(code_at, code_bytes, 'code (GUI area): daily folder (card-mount / clock-set check, row toggle / refresh)',
-            expect_zero=True)
-    img.put(data_at, data, 'daily folder: month names, ON / OFF texts', expect_zero=True)
-    img.put(rows_at, b''.join(struct.pack('<11I', *r) for r in rows + [new_row]),
-            'Storage folder rows: stock three + "Name folders by date"', expect_zero=True)
-    img.put(table_at, table, 'Storage folder, "Name folders by date" row: transitions (OK toggles, stays)', expect_zero=True)
-    img.put(evptr_at, struct.pack(f'<{DF_COUNT + 1}Q', *ptrs, va(table_at)), 'Storage folder transition pointers',
-            expect_zero=True)
-    struct.pack_into('<2Q', page, 0x10, va(rows_at), va(evptr_at))
-    struct.pack_into('<H', page, 0x20, DF_COUNT + 1)
-    img.put(page_at, page, 'Storage folder page record (copy, four rows)', expect_zero=True)
-    record = pm.STATE_TABLE + pm.STATE_SIZE * DF_STATE
-    st = struct.unpack_from('<HHI11Q', img.old, record)
-    if st[:2] != (2, DF_STATE) or (st[7], st[12]) != DF_STATE_STOCK:
-        raise ValueError('stock state 0x1E record differs')
-    img.put(record + 0x50, struct.pack('<Q', va(page_at)), 'state 0x1E (Storage folder): page record -> four rows',
-            expect=struct.pack('<Q', DF_STATE_STOCK[1]))
-    if img.u64(DF_CALLBACKS + 32) != DF_REFRESH_STOCK:
-        raise ValueError('stock Storage folder refresh callback differs')
-    img.put(DF_CALLBACKS + 32, struct.pack('<Q', code.labels['df_refresh']),
-            'Storage folder value refresh callback -> wrapper (ON / OFF of the new row)', expect=struct.pack('<Q', DF_REFRESH_STOCK))
-    for site in DF_OLD_SITES:
-        require(img.u32(site - BASE) == 0x94000000 | (((F_ROOM - site) // 4) & 0x3FFFFFF), f'stock folder check call {site:#x}')
-    require(img.u32(DF_FILE_SITE - BASE) == DF_FILE_STOCK, 'stock capture file-creation wrapper entry differs')
-    require(img.u32(DF_MOUNT_SITE - BASE) == DF_MOUNT_STOCK == _b_word(DF_MOUNT_SITE, DF_MOUNT_BACK), 'stock card-mount exit differs')
-    require(img.u32(DF_CLOCK_SITE - BASE) == DF_CLOCK_STOCK == _b_word(DF_CLOCK_SITE, F_CLOCK_SET), 'stock clock-set tail call differs')
-    require(not any(img.old[DF_PENDING - 0xA10002F00 + 0x8A2F00:][:4]), 'pending flag byte not in the zero gap')
-    require(img.u32(DF_MOUNT_B - BASE) == DF_MOUNT_B_STOCK, 'stock card-mount path B differs')
-    require(img.u32(DF_MOUNT_C - BASE) == DF_MOUNT_C_STOCK and
-            DF_MOUNT_C + (((DF_MOUNT_C_STOCK >> 5) & 0x7FFFF) << 2) == DF_MOUNT_C_TAKEN, 'stock card-mount path C differs')
-    for site, stock, label in ((DF_MOUNT_SITE, DF_MOUNT_STOCK, 'df_mount'), (DF_MOUNT_B, DF_MOUNT_B_STOCK, 'df_mount_b'),
-                               (DF_MOUNT_C, DF_MOUNT_C_STOCK, 'df_mount_c')):
-        img.put(site - BASE, struct.pack('<I', _b_word(site, code.labels[label])),
-                f'storage task, card mounted ({site:#x}) -> {label} (today\'s folder)', expect=struct.pack('<I', stock))
-    img.put(DF_CLOCK_SITE - BASE, struct.pack('<I', _b_word(DF_CLOCK_SITE, code.labels['df_clock'])),
-            'clock-set message -> df_clock (pending check after the stock handler)', expect=struct.pack('<I', DF_CLOCK_STOCK))
-    return dict(code=dict(at=hex(va(code_at)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
-                          labels_raw=dict(code.labels),
-                          listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
-                data=hex(va(data_at)), rows=hex(va(rows_at)), table=hex(va(table_at)), pointers=hex(va(evptr_at)),
-                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(DF_MOUNT_SITE), hex(DF_MOUNT_B), hex(DF_MOUNT_C), hex(DF_CLOCK_SITE)], pending=hex(DF_PENDING), done=hex(DF_DONE),
-                end=hex(va(at)))
-
-
-
-# ---- h9: our settings follow the banks ------------------------------------------------------------------------------
+# ---- h9 / i2: the custom frame follows the Custom Settings bank ------------------------------------------------------
 # Every bank operation (shooting menu / Custom Settings bank switch: store into the bank left, load the new one; copy
-# bank; the extended stash) goes through the copy API 0x41013A14(src slot, dst slot, list, count) -> 0x41013578, whose
-# loop copies each listed item with 0x410161F0(src, dst, id, &changed) (its only caller: `bl` at 0x410135C0).  That
-# copy is by item TYPE (1 / 2 / 4 bytes, or the blob size), so the padding bytes this patch keeps settings in are never
-# copied: the settings were global.  bc_copy replaces the call: the stock copy first, then, for the carrier items in
-# BC_TABLE, the same padding bytes from the source slot to the destination slot (addresses from the stock slot lookup
-# 0x410157E0(slot, id, &ptr), the one 0x410161F0 uses).  Carriers: 0x120B (shooting menu list) padding byte 1 = the
-# "Name folders by date" switch; 0x1AC6 (Custom Settings list) padding bytes 1..3 = the custom frame.  Not covered: the
-# bank reset (0x41016760 path) and Save / Load menu settings.
-# The folder name 0x2000600 is itself a shooting menu bank setting: when a bank load copies it into the live slot
-# (dst 0 from a bank slot), bc_copy sets BC_SWITCHED.  The storage code's settings-notice handler 0x408703B4 (its entry
-# replaced by `b bc_notice`; the stock body runs first) then runs the date check if that flag is set and the notice
-# carries the folder name (the bank switch's notice lists the whole shooting menu list), i.e. after the switch has
-# been committed and announced, the same moment the stock code takes over the new bank's folder name.
+# bank) goes through the copy API 0x41013A14(src slot, dst slot, list, count) -> 0x41013578, whose loop copies each
+# listed item with 0x410161F0(src, dst, id, &changed) (its only caller: `bl` at 0x410135C0).  That copy is by item TYPE
+# (1 / 2 / 4 bytes, or the blob size), so the padding bytes this patch keeps the custom frame in (after 0x1AC6, an item
+# of the Custom Settings list) are never copied.  bc_copy replaces the call: the stock copy first, then, for the carrier
+# items in BC_TABLE, the same padding bytes from the source slot to the destination slot (addresses from the stock slot
+# lookup 0x410157E0(slot, id, &ptr), the one 0x410161F0 uses).  Not covered: the bank reset (0x41016760 path) and
+# Save / Load menu settings.  i2: "Name folders by date" removed (h9 also carried its switch and hooked the storage
+# settings notice; i1 the shooting-screen tick).
 BC_AT, BC_LIMIT = 0x89D000, 0x89FF00          # free text after the Auto ISO code (copied, executable)
 BC_COPY_SITE, F_ITEM_COPY, F_SLOT_PTR = 0x410135C0, 0x410161F0, 0x410157E0
-BC_NOTICE_SITE, BC_NOTICE_STOCK = 0x408703B4, 0xF81D0FF6   # str x22, [sp, #-0x30]!
-BC_SWITCHED = DF_PENDING + 2                  # zero gap, 0 at boot
-BC_TABLE = ((0x120B, 1), (0x1AC6, 3))         # carrier item (low 24 bits), bytes after its value (from byte 1)
-BC_TABLE_OFF = 0x400                          # the table: {u32 item, u32 bytes} ..., {0, 0}
-BC_TICK_SITE, BC_TICK_STOCK = 0x40407718, 0xF81E0FF4   # shooting-screen GUI tick entry: str x20, [sp, #-0x20]!
+BC_TABLE = ((0x1AC6, 3),)                     # carrier item (low 24 bits), bytes after its value (from byte 1)
+BC_TABLE_OFF = 0x100                          # the table: {u32 item, u32 bytes} ..., {0, 0}
 
 
-def bc_code(cs, at, df_check, on_text):
+def bc_code(cs, at):
     b = Block(at)
     b.labels['bc_table'] = at + BC_TABLE_OFF
     # bc_copy(src, dst, id, &changed): stock item copy, then the carrier's padding bytes
@@ -2841,14 +2513,6 @@ def bc_code(cs, at, df_check, on_text):
     b.mov_wr(22, 0)
     b.tbz_w(22, 0, 'bc_out')
     _r(b, 0x12005EB7, 'and w23, w21, #0xffffff')
-    b.cbnz_w(20, 'bc_carry')                  # loaded into the live slot ...
-    b.cbz_w(19, 'bc_carry')                   # ... from a bank slot ...
-    b.cmp_wi(23, ID_FOLDER_NAME & 0xFFF)      # ... the folder name (0x2000600: low 24 bits 0x600)
-    b.b_cond('ne', 'bc_carry')
-    b.mov_x64(8, BC_SWITCHED)
-    b.mov_w(9, 1)
-    b.strb_w(9, 8)
-    b.label('bc_carry')
     b.adr(10, 'bc_table')
     b.label('bc_find')
     b.ldr_w(9, 10)
@@ -2884,74 +2548,6 @@ def bc_code(cs, at, df_check, on_text):
     b.ldp(20, 21, 0x10)
     b.ldp_post(19, 30, 0x40)
     b.ret()
-    # bc_notice(x0, batch {.., u32 count @4, {u32 id, u32 value} @8 ...}): stock handler, then the date check after a
-    # shooting menu bank switch
-    b.label('bc_notice')
-    b.stp_pre(19, 30, -0x20)
-    b.stp(20, 21, 0x10)
-    b.mov_x(19, 1)
-    b.bl('bc_notice_stock')
-    b.mov_wr(20, 0)
-    b.mov_x64(8, BC_SWITCHED)
-    b.ldrb_w(9, 8)
-    b.cbz_w(9, 'bn_out')
-    b.ldr_w(10, 19, 4)
-    b.add_xi(11, 19, 8)
-    b.mov_w(12, ID_FOLDER_NAME & 0xFFFF)
-    b.movk_w16(12, ID_FOLDER_NAME >> 16)
-    b.label('bn_find')
-    b.cbz_w(10, 'bn_out')
-    b.ldr_w(9, 11)
-    b.cmp_w(9, 12)
-    b.b_cond('eq', 'bn_hit')
-    b.add_xi(11, 11, 8)
-    b.subs_wi(10, 10, 1)
-    b.b('bn_find')
-    b.label('bn_hit')
-    b.strb_w(31, 8)
-    b.bl(df_check)
-    b.label('bn_out')
-    b.mov_wr(0, 20)
-    b.ldp(20, 21, 0x10)
-    b.ldp_post(19, 30, 0x20)
-    b.ret()
-    # i1: first shooting-screen tick after power-on (0x40407718, its first instruction replayed at the end): the date
-    # check again, once the card, the clock and the restored settings are all in place; repeated while the clock is
-    # not set.  Then the row readout "ON abc" (a = card mount, b = clock set, c = this check) in the ON text (RW alias).
-    b.label('bc_tick')
-    b.stp_pre(0, 1, -0xA0)
-    for k, (r1, r2) in enumerate(((2, 3), (4, 5), (6, 7), (8, 9), (10, 11), (12, 13), (14, 15), (16, 17)), 1):
-        b.stp(r1, r2, 0x10 * k)
-    b.str_x(30, 31, 0x90)
-    b.mov_x64(8, BC_SWITCHED)
-    b.ldrb_w(9, 8, DF_GUI_DONE - BC_SWITCHED)
-    b.cbnz_w(9, 'bt_out')
-    b.bl(df_check)
-    b.mov_x64(8, BC_SWITCHED)
-    b.strb_w(0, 8, DF_DIAG_GUI - BC_SWITCHED)
-    b.cmp_wi(0, DF_ST_CLOCK)
-    b.b_cond('eq', 'bt_text')
-    b.mov_w(9, 1)
-    b.strb_w(9, 8, DF_GUI_DONE - BC_SWITCHED)
-    b.label('bt_text')
-    b.mov_x64(10, on_text)
-    b.mov_w(9, 0x20)
-    b.strb_w(9, 10, 2)
-    for k, d in enumerate((DF_DIAG_MOUNT, DF_DIAG_CLOCK, DF_DIAG_GUI)):
-        b.ldrb_w(9, 8, d - BC_SWITCHED)
-        _add_wi(b, 9, 9, 0x30)
-        b.strb_w(9, 10, 3 + k)
-    b.strb_w(31, 10, 6)
-    b.label('bt_out')
-    b.ldr_x(30, 31, 0x90)
-    for k, (r1, r2) in reversed(list(enumerate(((2, 3), (4, 5), (6, 7), (8, 9), (10, 11), (12, 13), (14, 15), (16, 17)), 1))):
-        b.ldp(r1, r2, 0x10 * k)
-    b.ldp_post(0, 1, 0xA0)
-    _r(b, BC_TICK_STOCK, 'str x20, [sp, #-0x20]!')
-    b.b(BC_TICK_SITE + 4)
-    b.label('bc_notice_stock')                # the stock handler, first instruction replayed
-    _r(b, BC_NOTICE_STOCK, 'str x22, [sp, #-0x30]!')
-    b.b(BC_NOTICE_SITE + 4)
     listing = b.listing(cs)
     for index, text in getattr(b, 'expect', {}).items():
         if _norm(listing[index][2]) != _norm(text):
@@ -2959,32 +2555,21 @@ def bc_code(cs, at, df_check, on_text):
     return b, b.bytes(), listing
 
 
-def bank_carry(img, cs, df_labels, df_data):
-    """h9: the "Name folders by date" switch and the custom frame follow their banks; date check after a shooting menu
-    bank switch (see BC_* above)."""
-    on_text = df_data + 48 + TEXT_SLOT_BYTES + 0xA0F800000 - 0x40200000   # RW alias of the row's "ON" text
-    code, code_bytes, listing = bc_code(cs, va(BC_AT), df_labels['df_check'], on_text)
+def bank_carry(img, cs):
+    """h9 / i2: the custom frame (crop factor, ratio) follows the Custom Settings bank (see BC_* above)."""
+    code, code_bytes, listing = bc_code(cs, va(BC_AT))
     require(len(code_bytes) <= BC_TABLE_OFF, 'bank carry code too large')
     table = b''.join(struct.pack('<2I', i, n) for i, n in BC_TABLE) + bytes(8)
     require(img.u32(BC_COPY_SITE - BASE) == _bl_word(BC_COPY_SITE, F_ITEM_COPY), 'stock item-copy call differs')
-    require(img.u32(BC_NOTICE_SITE - BASE) == BC_NOTICE_STOCK, 'stock storage notice handler entry differs')
-    require(img.u32(BC_TICK_SITE - BASE) == BC_TICK_STOCK, 'stock shooting-screen tick entry differs')
-    require(not any(img.old[DF_GUI_DONE - 0xA10002F00 + 0x8A2F00:][:4]), 'startup status bytes not in the zero gap')
-    require(not any(img.old[BC_SWITCHED - 0xA10002F00 + 0x8A2F00:][:1]), 'bank-switch flag not in the zero gap')
-    img.put(BC_AT, code_bytes, 'code: bank carry (padding of 0x120B / 0x1AC6 copied with bank copies) + date check '
-            'after a shooting menu bank switch', expect_zero=True)
+    img.put(BC_AT, code_bytes, 'code: bank carry (padding of 0x1AC6 = custom frame copied with bank copies)', expect_zero=True)
     img.put(BC_AT + BC_TABLE_OFF, table, 'bank carry: carrier table {item, padding bytes}', expect_zero=True)
     img.put(BC_COPY_SITE - BASE, struct.pack('<I', _bl_word(BC_COPY_SITE, code.labels['bc_copy'])),
             'bank copy loop: item copy -> bc_copy (carrier padding follows)', expect=struct.pack('<I', _bl_word(BC_COPY_SITE, F_ITEM_COPY)))
-    img.put(BC_NOTICE_SITE - BASE, struct.pack('<I', _b_word(BC_NOTICE_SITE, code.labels['bc_notice'])),
-            'storage settings-notice handler -> bc_notice (date check after a shooting menu bank switch)',
-            expect=struct.pack('<I', BC_NOTICE_STOCK))
-    img.put(BC_TICK_SITE - BASE, struct.pack('<I', _b_word(BC_TICK_SITE, code.labels['bc_tick'])),
-            'shooting-screen tick -> bc_tick (startup date check once everything is loaded)', expect=struct.pack('<I', BC_TICK_STOCK))
     return dict(code=dict(at=hex(va(BC_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
-                table_at=hex(va(BC_AT + BC_TABLE_OFF)), sites=[hex(BC_COPY_SITE), hex(BC_NOTICE_SITE), hex(BC_TICK_SITE)], switched=hex(BC_SWITCHED), on_text=hex(on_text),
+                table_at=hex(va(BC_AT + BC_TABLE_OFF)), sites=[hex(BC_COPY_SITE)],
                 table=[dict(item=hex(i), bytes=n) for i, n in BC_TABLE])
+
 
 # ---- Auto ISO dials (h5) -----------------------------------------------------------------------------------------
 # h5: with the ISO button (or any button assigned the ISO function) held and Auto ISO on (photo), the main dial edits

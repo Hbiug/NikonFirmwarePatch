@@ -20,9 +20,6 @@ Focus shift shooting
 Interval timer (e0, not camera-tested)
 - **Intervals below 1 s**: Photo shooting menu › Interval timer shooting › Interval accepts **00:00'00"** (shoot as fast as the camera allows) and **0.1 s to 0.9 s** in 0.1 s steps (stock: 1 s minimum, plus a 0.5 s step hidden in the firmware). Set hours and minutes to 00, then go below 01 in the seconds column; the row shows 00:00'00.N". See [Interval timer below 1 s](#interval-timer-below-1-s-e0).
 
-Storage folder (g0, not camera-tested)
-- **Name folders by date**: Photo shooting menu › Storage folder gets a fourth row; OK switches it ON / OFF. With it ON, the folder name is set to the day (e.g. `NOV28`) at power-on and after a shooting menu bank switch; the folder number is kept (i1, as the stock *Rename*). See [One folder per day](#one-folder-per-day-g0).
-
 Framing grid
 - **Custom frame**: Custom Settings > Grid type (photo) gets a sixth entry. Its page sets a **crop factor** from 1.00x to 1.50x (0.05 steps) and an **aspect ratio X:Y** (1–99 each; default 1.00x 3:2 = the whole frame). Live view draws the largest X:Y rectangle centred in the crop area. OK starts / ends editing a value, up / down / the dials change it, back stores it. Since h9 the crop factor and ratio belong to the **Custom Settings bank**, like the grid type itself ([details](#settings-that-follow-the-banks-h9)).
 
@@ -32,7 +29,7 @@ Framing grid
 - The menu-bank changes were used on a camera during development (a link defect found there was fixed).
 - The focus shift additions (end point, frame estimate, current focus distance, i-menu start) and the Custom frame grid have been **tested on the camera and work**. They were also checked offline (independent verifier, instruction-level harness, menus in a QEMU emulator).
 - **e0 interval timer below 1 s: not tested on a camera.** Checked offline only: verifier, an instruction-level harness of the changed firmware routines, and the Interval page in the emulator (0.0 / 0.1 / 0.2 s steps, OK stores 0.1 s and 0 s, the page reopens on the stored 0.1 s, 01:00'00" still shows the stock form). The emulator cannot run a real interval series (its clock is not set).
-- **g0 one folder per day: not tested on a camera.** Checked offline: verifier, instruction-level harness (22 checks, the stock image is detected), and the Storage folder page in the emulator (the row, OK toggles OFF → ON → OFF → ON). A shot could not be taken in the emulator (its capture path faulted, with the stock firmware as well).
+- **Name folders by date (g0..i1): removed in i2.** On the camera the power-on check never renamed the folder (i1's readout: the card-mount hooks did not run there); a rename alone does not move shooting to a new folder, because each folder number exists once on the card and keeps its name, so a per-day folder needs a new number, which makes banks diverge. An i1 power-on froze once (battery pull). See [One folder per day (removed)](#one-folder-per-day-removed-in-i2).
 - **h5 Auto ISO dials with live display:** camera-tested as the o2 test build (same code): ISO held + main dial = maximum shown in the ISO field, + sub dial (P / A) = minimum shutter shown in the shutter field, rear screen and viewfinder. Checked offline: verifier, instruction-level harness (49 checks), emulator (see [Auto ISO dials](#auto-iso-dials-with-live-display-h5)).
 - A test raising Multiple exposure above 10 shots froze the camera ("busy") and was reverted; it is not in the current build.
 
@@ -137,65 +134,23 @@ python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin 
 
 Expected: `Z_8_0420.bin`, SHA-256 `25223ee464e36f4c62dea5f90ab1a3067b4184e6e0c9c191ff76469158a8cdc7`. Against g0 the EG differs only in those three words, the identity text and the CRC.
 
-## One folder per day (g0)
+## One folder per day (removed in i2)
 
-Photo shooting menu › **Storage folder** › **Name folders by date** (new fourth row, under *Select folder from list*). OK switches it ON / OFF. Since h9 the setting belongs to the **shooting menu bank** (each bank A–D has its own ON / OFF, see [Settings that follow the banks](#settings-that-follow-the-banks-h9)); it survives power-off like the menu-bank switch (padding byte after item `0x120B`; a bank never set is OFF).
+g0 added Photo shooting menu › Storage folder › **Name folders by date**; i2 removes it entirely: no row, no string, no hook. Every site it used is stock again and the verifier checks that (release folder check calls `0x40F97064` / `0x40F9726C` / `0x40FB3D30`, capture file-creation wrapper `0x40F82730`, card-mount exits `0x4086405C` / `0x408641D4` / `0x4086AADC`, clock-set call `0x40CC8610`, storage settings notice `0x408703B4`, shooting-screen tick `0x40407718`, Storage folder page and callbacks).
 
-With it ON, the camera compares today's date, as `MMMDD` (`NOV28`), with the folder name setting (the five characters that *Rename* sets). When they differ it sets the folder name to `MMMDD`, exactly what the stock *Rename* does; **the folder number is kept** (i1; g0..h9 also ran the stock "new folder" step, which moved the number on only when the current folder had files, so banks could end up with different numbers for the same day). The stock code creates the folder when the first file is written. Nothing is created on days without shots; no other state is kept (the comparison is with the name).
+Why it was dropped (camera results with h9 and i1):
+- The power-on check never renamed the folder. The i1 status readout showed `005`: none of the three card-mount hooks ran on the camera at power-on (the emulator mounts the card differently), and the later check found the name setting already at today's name while shooting still went to the existing folder. A folder number exists once on the card and keeps the name it was created with; the name setting only applies when a new folder number is created. A per-day folder therefore needs a new number each day, and each shooting menu bank keeps its own folder number, so banks would drift apart for the same day.
+- One power-on with i1 froze (battery pull needed). Its cause could not be traced (no camera log); i1 was the first build with the shooting-screen hook.
 
-**Readout (i1, temporary).** With the switch ON the row shows `ON` and three digits: what the card-mount check, the clock-set check and the first shooting-screen check found after this power-on. 0 = did not run, 1 = switch off, 2 = clock not set, 3 = date out of range, 4 = folder name unreadable, 5 = already today's name, 6 = renamed. Example: `ON 206` = the card mount came before the clock, the shooting-screen check renamed.
+The history stays in git (g0..i1) and in the project notes.
 
-- **Folder names.** DCF (the card folder standard the camera follows) requires three digits 100–999 plus exactly five characters (A–Z, 0–9, _). So the name is `NNN` + `MMMDD`; a fully numeric `26_11_28` is not possible, and the year is not part of the name.
-- **When it happens (i1).** The check runs once per power-on on the **first card mount**, again on the **first shooting-screen tick** after power-on (the shooting screen's GUI tick `0x40407718`; by then the card, the clock and the restored settings are in place; repeated each tick while the clock is not set), and after each **shooting menu bank switch** ([details](#settings-that-follow-the-banks-h9)) (the storage task's mount / folder scan at power-on). A card inserted later does not run it: the folder name setting is shared by both slots, so a rename then could land while the buffer is still writing to the other card. A done byte in the zero gap (`0xA10002F21`, 0 at every boot) records that the first mount ran. The stock code has three mount paths and all three are hooked: `0x4086405C` (branch back to the storage loop), `0x408641D4` (after the mount call at `0x408641B0`, replays `ldr w0, [sp, #0x24]`) and `0x4086AADC` (after the mount call in `0x4086A8F4`, replays `cbnz w21`). Each hook sits right after the storage lock is released and **before** the stock code announces the card to the rest of the camera (`0x40875B3C`: the card-event broadcast to its listeners, among them the GUI, the continuous-release control, USB/PTP, SnapBridge/network services). If the camera clock has not been loaded yet at that moment, the check is marked pending and runs right after the **clock-set message** (`0x40CC8610` → stock handler `0x40CC8040` first). Nothing runs while shooting. Shots taken after midnight without switching the camera off stay in the previous day's folder until the next power-on or shooting menu bank switch; standby (screen off) is not a power-off. History: g0..h5 hooked the release folder check `0x4086A0CC`, which a normal shot does not reach (the setting did nothing on the camera); h6 hooked the capture file-creation wrapper `0x40F82730`; h7 ran on every card mount; h8 on the first one only; h9 adds the bank switch; i1 adds the shooting-screen check (the camera kept yesterday's name after a power-on with h9) and drops the new-folder step.
-- **Clock not set**: nothing happens.
-- **Select folder from list / by number** still work, but with the switch ON the next power-on on a day whose name differs from the selected folder's moves on to a new folder. Turn the switch OFF to keep shooting into an older folder.
-- **Emulator.** Menu row checked. h8, debug copy with a fixed date (the emulator never loads the camera clock) and the switch forced on, two boots with a trace of the storage calls and the card-event broadcast:
-  - empty card: power-on mount C → stock recompute and broadcast (event `0x432002D`, also sent before the announcement in stock) → **our check** (name `DEC04`, name cache refreshed, new-folder step: stays 100, no broadcast of its own) → stock announcement (event `0x4320022`); then mount B → done byte set, check skipped → stock announcement `0x4320023`. The whole check took about 1.5 ms of emulated time, all inside the storage task, nothing else ran in between.
-  - card with `DCIM/100NCZ_8/DSC_0001.NEF`: the same order; the name change makes the stock recompute send one more `0x432002D` (the same event type the stock mount sends just before), the new-folder step moves to the next number, then the announcement. Storage folder page: `DEC04`, number `101`; the existing file stays in `100NCZ_8`; no folder is created on the card until the first file is written.
-  - The clock-pending path cannot be triggered in the emulator and is covered by the instruction-level harness (40 checks: all three mount paths, first mount only, pending clock).
-- **File numbers** continue across folders (stock behaviour when the camera moves to a new folder; *File number sequence* settings apply as usual).
+## Custom frame follows the Custom Settings bank (h9, i2)
 
-Build (on top of f3, see below):
+The **Custom frame** crop factor and aspect ratio belong to the **Custom Settings bank**, like the grid type that selects the custom frame. Switching banks (the bank left keeps its values, the new bank's values become current), *Keep stored* / *Auto-store*, linked banks and *Copy* bank carry them. Not covered: **resetting a bank** (the values stay as they were) and **Save / Load menu settings** on the card. A bank that never had a value set starts at 1.00x 3:2.
 
-```sh
-python bankmode.py "/path/to/Z_8_0311.bin" --version 04.20 --tag g0 --precapture --lossless-he --pixelshift --output build/bank-photo
-python verify_bankmode.py "/path/to/Z_8_0311.bin" build/bank-photo/Z_8_0420.bin --version 04.20 --tag g0 --precapture --lossless-he --pixelshift
-python tests/daily_folder_harness/run.py build/bank-photo/Z_8_0420.bin --qemu /path/to/qemu-system-aarch64
-python tests/daily_folder_harness/run.py /path/to/Z_8_0311.bin --stock --qemu /path/to/qemu-system-aarch64   # must detect stock
-```
+How: every bank operation copies its list of settings with one stock routine per setting (`0x410161F0`, called only from the copy loop at `0x410135C0`), and that copy only moves the setting's own size, never the spare bytes after it where the custom frame lives (after `0x1AC6`, in the Custom Settings list). The call is replaced by `bc_copy` (code at `0x409FD000`): the stock copy first, then, for the settings in a small table (`0x409FD100`: `0x1AC6`, 3 bytes), the same spare bytes between the same two slots, with the addresses from the stock slot lookup `0x410157E0`. It runs in the bank switch's own context and only copies memory (no lock, no message, no settings write).
 
-Expected output: `Z_8_0420.bin`, SHA-256 `7c66f4be8e6c77323627f3566dfb53cfadafbd2507d3255021f5c3bf92ab648f`. Without the toolkit features (`--tag g0` only): `e372b515b632e7eb715e3141034ee402b7f5ce58196be99c27c3cd0fada0408e`; with `--precapture` only: `957ad71feeb523c315c1f3f3f8b896d2490a0b61ba16780b7ff4b9ce0cb88170`.
-
-**String fix in g0.** In f2 / f3 this patch's menu strings used ids 3137.., which overlap the toolkit's pixel-shift ids 3142..3146: in those builds the *Save current settings to bank* option read "Pixel shift merge" and four focus shift texts (*Focus end point*, *Clear end point*, the slider legend and an empty guide) were replaced by pixel-shift texts. From g0 this patch's strings start at 3153, after every toolkit feature's ids.
-
-| Storage folder page | |
-|---|---|
-| <img src="images/bankmode-daily-folder-row.png" width="420" alt="Storage folder page with the Name folders by date row" /> | |
-
-## Settings that follow the banks (h9)
-
-Two of the patch's own settings now belong to a bank, like the stock settings next to them:
-
-- **Name folders by date** ON / OFF → the **shooting menu bank** (A–D each have their own switch).
-- **Custom frame** crop factor and aspect ratio → the **Custom Settings bank** (the grid type that selects the custom frame was already a Custom Settings bank setting).
-
-Everything the stock bank code does carries them: switching banks (the bank left keeps its values, the new bank's values become current), *Keep stored* / *Auto-store*, linked banks, *Copy* bank. Not covered: **resetting a bank** (our values stay as they were) and **Save / Load menu settings** on the card. A bank that never had a value set starts at the default (date folders OFF, custom frame 1.00x 3:2). The rest of the patch's settings stay global.
-
-How: every bank operation copies its list of settings with one stock routine per setting (`0x410161F0`, called only from the copy loop at `0x410135C0`), and that copy only moves the setting's own size, never the spare bytes after it where these values live (after `0x120B`, which is in the shooting menu bank list, and after `0x1AC6`, in the Custom Settings list). The call is replaced by `bc_copy` (code at `0x409FD000`): the stock copy first, then, for the two settings in a small table (`0x409FD200`: `0x120B` 1 byte, `0x1AC6` 3 bytes), the same spare bytes between the same two slots, with the addresses from the stock slot lookup `0x410157E0`.
-
-**Date folders after a bank switch.** The folder name is itself a shooting menu bank setting (stock: each bank keeps its own storage folder). So after a bank switch the camera takes over that bank's folder name. With h9 the date check also runs then: `bc_copy` notes when a bank load copies the folder name into the current settings, and the storage code's settings-notice handler (`0x408703B4`, the stock handler runs first) runs the check when that note is set and the notice carries the folder name. This is the moment the stock code takes over the new bank's folder name; the notice is delivered by the settings store after the switch is committed (its queue lock is released before the subscriber is called, `0x41014218`).
-
-Checks: verifier (both sites, stock copy first with the caller's arguments, calls, stores, constants, table; seven deliberate mutations caught, h8 rejected); harness (59 checks, 19 new: per-byte carry for both settings, other settings untouched, failed copies, the bank-switch note, the notice cases, an A → B → A switch); emulator, debug copy with a fixed date and linked banks on (so each shooting bank switch also switches the Custom Settings bank), card with a picture in `100NCZ_8`:
-
-| Step | Bank | Folder | Date folders (current / A / B) | Custom frame (current / A) |
-|---|---|---|---|---|
-| boot, custom frame set to 04 05 03 | A | NCZ_8, 100 | OFF | 04 05 03 |
-| ON in A | A | NCZ_8, 100 | ON | 04 05 03 |
-| A → B | B | NCZ_8, 100 | OFF / ON / OFF | default / 04 05 03 |
-| ON in B, B → A | A | DEC04, 101 | ON / ON / ON | 04 05 03 / 04 05 03 |
-| A → B | B | DEC04, 101 | ON | default |
-
-The trace shows the check running about 30 ms after the switch, inside the settings-notice handler: name set, name cache refreshed, next folder number (101, because 100 has a file); the name change's own notice follows and does not run the check again. The frame drawing itself cannot be seen in the emulator (no grid drawing there); it reads the same bytes the table shows.
+Checks: verifier (site, stock copy first with the caller's arguments, calls, stores, table, nothing else in the area; mutations caught); `tests/bank_carry_harness` (12 checks: carry for `0x1AC6`, `0x120B` and other items stock copy only, failed copies / lookups, an A → B → A switch, preserved registers; the stock image is detected); h9 emulator run with linked banks: custom frame bytes 04 05 03 stored in bank A on A → B, current settings B's default, back on B → A.
 
 ## With the toolkit's RAW pre-capture (f1, toolkit v0.4.0)
 
