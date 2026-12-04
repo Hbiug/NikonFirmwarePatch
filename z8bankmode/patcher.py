@@ -2485,9 +2485,10 @@ def fast_interval(img, cs, code_at):
 # folder number with the five-character name MMMDD (e.g. 101NOV28; DCF folder names are three digits 100..999 + five
 # characters, so a fully numeric name such as 26_11_28 is not possible).  The stock still-release folder check
 # 0x4086A0CC(count, &flags) ("is there room for count files in the current folder", followed by the stock automatic
-# next-folder step when there is not) is called from three places: the two single/continuous release paths through
-# 0x40F96FA4, 0x40F970F4 and the focus shift start 0x40FB3AC0.  Each call goes through df_pre first: when the switch is
-# on, the camera clock is set and today's MMMDD differs from the folder name setting (item 0x2000600, the name new
+# next-folder step when there is not) turned out NOT to be on the normal shot path (h6, camera report + emulator trace:
+# a shot goes 0x40F85C30 -> 0x40F82730 -> 0x40866260 "create the next file" without it).  h6 hooks the entry of the
+# capture file-creation wrapper 0x40F82730 instead (called before each file of a shot is created); df_file runs the
+# date check, then the stock wrapper (its first instruction `sub sp, sp, #0x40` replayed).  When the switch is on, the camera clock is set and today's MMMDD differs from the folder name setting (item 0x2000600, the name new
 # folders get, also set by Rename and by Select folder from list), it stores MMMDD in that item (stock set-bytes API, as
 # Rename does) and runs the stock "new folder" step 0x4086A048 / 0x40869F64(0) that the interval timer's "Starting storage
 # folder > New folder" uses (next free number; the folder itself is created by the stock code when the first file is
@@ -2505,8 +2506,10 @@ DF_COUNT, DF_ROW_ITEMS = 3, (0x2AC7, 0x298E, 0x2990)
 DF_TABLE_LEN = 16                             # entries of the "Select folder from list" table (last: event 0x3BB)
 DF_OK_EVENTS, DF_LIST_STATE, DF_STAY = [0x286, 0x28B, 0x29F, 0x2AE], 0x22, 0x68C
 DF_TEXT_SLOT = 2                              # the stock refresh uses text slots 0 and 1 on this page
-DF_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)   # bl 0x4086A0CC
+DF_OLD_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)   # g0..h5 hooks (bl 0x4086A0CC): stock again in h6
+DF_FILE_SITE, DF_FILE_STOCK = 0x40F82730, 0xD10103FF   # capture file-creation wrapper entry: sub sp, sp, #0x40
 F_ROOM, F_CAN_NEW, F_NEW_FOLDER = 0x4086A0CC, 0x4086A048, 0x40869F64
+F_STORAGE_REFRESH, DF_REFRESH_NAME = 0x408643D4, 0x10   # locked storage-settings refresh; flag 0x10: folder name cache
 F_DATETIME = 0x40CC7B64                        # (NULL, out) -> 1 clock set; out: u16 year, u8 month 1..12, u8 day 1..31, ...
 F_GET_BYTES, F_SET_BYTES = 0x41012D68, 0x4101320C   # (id, buf, size, file, line) -> 0 ok ; (id, buf, size, 1) -> 0 ok
 ID_FOLDER_NAME = 0x2000600                    # 6 bytes: five characters + NUL
@@ -2519,12 +2522,26 @@ def df_code(cs, at, data_at):
     b = Block(at)
     b.labels['months'] = data_at
     b.labels['texts'] = data_at + 48
-    # df_pre(count, flags*): the release-time folder check, today's folder first
-    b.label('df_pre')
+    # df_file: entry of the capture file-creation wrapper 0x40F82730 (x0..x7 kept): today's folder first, then the stock
+    # wrapper with its first instruction replayed
+    b.label('df_file')
+    b.stp_pre(29, 30, -0x50)
+    b.stp(0, 1, 0x10)
+    b.stp(2, 3, 0x20)
+    b.stp(4, 5, 0x30)
+    b.stp(6, 7, 0x40)
+    b.bl('df_check')
+    b.ldp(6, 7, 0x40)
+    b.ldp(4, 5, 0x30)
+    b.ldp(2, 3, 0x20)
+    b.ldp(0, 1, 0x10)
+    b.ldp_post(29, 30, 0x50)
+    _r(b, DF_FILE_STOCK, 'sub sp, sp, #0x40')
+    b.b(DF_FILE_SITE + 4)
+    # df_check: switch on, clock set, today's MMMDD differs from the folder name -> name MMMDD + stock new-folder step
+    b.label('df_check')
     b.stp_pre(19, 30, -0x40)
     b.stp(20, 21, 0x10)
-    b.mov_wr(19, 0)
-    b.mov_x(20, 1)
     b.mov_x64(8, DF_RAM)
     b.ldrb_w(8, 8)
     b.tbz_w(8, 0, 'dp_done')
@@ -2579,14 +2596,14 @@ def df_code(cs, at, data_at):
     b.mov_w(2, 6)
     b.mov_w(3, 1)
     b.bl(F_SET_BYTES)                         # new folders are named MMMDD
+    b.mov_w(0, DF_REFRESH_NAME)               # h6: storage's name cache now (the item notice reaches it only after
+    b.bl(F_STORAGE_REFRESH)                   #     the first file is created when called from the capture task)
     b.mov_w(0, 0)
     b.bl(F_NEW_FOLDER)                        # next folder number (file numbering continues, as the stock folder-full step)
     b.label('dp_done')
-    b.mov_wr(0, 19)
-    b.mov_x(1, 20)
     b.ldp(20, 21, 0x10)
     b.ldp_post(19, 30, 0x40)
-    b.b(F_ROOM)
+    b.ret()
     # df_toggle(context): OK on the row: flip the switch, our text, then the stock page redraw (as cf_ok does)
     b.label('df_toggle')
     b.stp_pre(19, 30, -0x10)
@@ -2698,15 +2715,15 @@ def daily_folder(img, ids, cs, code_at, rec_at):
         raise ValueError('stock Storage folder refresh callback differs')
     img.put(DF_CALLBACKS + 32, struct.pack('<Q', code.labels['df_refresh']),
             'Storage folder value refresh callback -> wrapper (ON / OFF of the new row)', expect=struct.pack('<Q', DF_REFRESH_STOCK))
-    for site in DF_SITES:
-        stock = 0x94000000 | (((F_ROOM - site) // 4) & 0x3FFFFFF)
-        delta = code.labels['df_pre'] - site
-        img.put(site - BASE, struct.pack('<I', 0x94000000 | ((delta // 4) & 0x3FFFFFF)),
-                f'release folder check at {site:#x} -> df_pre (today\'s folder first)', expect=struct.pack('<I', stock))
+    for site in DF_OLD_SITES:
+        require(img.u32(site - BASE) == 0x94000000 | (((F_ROOM - site) // 4) & 0x3FFFFFF), f'stock folder check call {site:#x}')
+    require(img.u32(DF_FILE_SITE - BASE) == DF_FILE_STOCK, 'stock capture file-creation wrapper entry differs')
+    img.put(DF_FILE_SITE - BASE, struct.pack('<I', _b_word(DF_FILE_SITE, code.labels['df_file'])),
+            'capture file-creation wrapper entry -> df_file (today\'s folder first)', expect=struct.pack('<I', DF_FILE_STOCK))
     return dict(code=dict(at=hex(va(code_at)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
                 data=hex(va(data_at)), rows=hex(va(rows_at)), table=hex(va(table_at)), pointers=hex(va(evptr_at)),
-                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(s) for s in DF_SITES],
+                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(DF_FILE_SITE)],
                 end=hex(va(at)))
 
 

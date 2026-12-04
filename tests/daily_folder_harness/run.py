@@ -4,7 +4,8 @@
 
 Loads the patch's GUI-area code and records from the EG image of the given package at their real addresses (the stock
 routines they call are stubs, see harness.c / link.ld).  The entry points are read from the image itself: the target
-of the release folder-check call at 0x40F97064, the OK action of the Storage folder page's fourth row and the page's
+of the branch at the capture file-creation wrapper entry 0x40F82730 (h6; g0..h5 hooked the release folder-check call at
+0x40F97064), the OK action of the Storage folder page's fourth row and the page's
 refresh callback.  With --stock the official image is used: its call goes to the stock check and its page has no
 fourth row, so the checks of the new behaviour must fail (the harness's own negative control).
 """
@@ -18,7 +19,7 @@ from z8prores import menu as pm
 
 BASE = 0x40160000
 SLICES = [(0x40A02000, 0x40A02F00), (0x40A03000, 0x40A04000)]
-SITE, F_ROOM, REFRESH_STOCK = 0x40F97064, 0x4086A0CC, 0x40602C94
+SITE, REFRESH_STOCK = 0x40F82730, 0x40602C94
 PAGE_PTR = pm.STATE_TABLE + pm.STATE_SIZE * 0x1E + 0x50
 CALLBACK = 0xA028E68A0 - 0xA02808000 + 0x4B13000 + 32
 
@@ -29,8 +30,8 @@ def data_off(v):
 
 def entries(eg):
     w = struct.unpack_from('<I', eg, SITE - BASE)[0]
-    if w >> 26 != 0b100101:
-        raise SystemExit('the call at 0x40F97064 is not a bl')
+    if w >> 26 not in (0b000101, 0b100101):
+        raise SystemExit('the entry of 0x40F82730 is not a branch')
     d = w & 0x3FFFFFF
     pre = SITE + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
     refresh = struct.unpack_from('<Q', eg, CALLBACK)[0]
@@ -54,7 +55,7 @@ def main():
     a = ap.parse_args()
     eg = Package(a.package.read_bytes()).eg
     pre, toggle, refresh = entries(eg)
-    print(f'df_pre {pre:#x}, toggle {toggle:#x}, refresh {refresh:#x}')
+    print(f'df_file {pre:#x}, toggle {toggle:#x}, refresh {refresh:#x}')
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         run = lambda *c: subprocess.run(c, check=True)

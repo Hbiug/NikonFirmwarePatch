@@ -35,7 +35,8 @@ static int clock_set, can_new, get_fail, seq;
 static u16 year; static u8 month, day;
 static u8 cur_name[6], set_name[6];
 static u32 set_id, set_size, set_flag, set_calls, set_seq, get_id, get_size, new_calls, new_arg, new_seq;
-static u32 room_count, room_calls, room_seq, room_ret; static void *room_flags;
+static u32 sref_calls, sref_arg, sref_seq;
+static u32 room_calls, room_seq, room_ret; static u64 room_args[4]; static u64 room_sp;
 static u32 refresh_calls, child_item, child_kind, text_slot, text_style, content_slot, content_calls; static void *refresh_ctx, *child_ctx, *content_obj;
 static char text[16]; static void *child_ret; static void *redraw_arg; static u32 redraw_calls, redraw_after_text;
 __attribute__((noinline, used)) u32 c_dt(void *base, u8 *out) {
@@ -55,8 +56,13 @@ __attribute__((noinline, used)) int c_set(u32 id, const u8 *buf, u32 size, u32 f
     return 0;
 }
 __attribute__((noinline, used)) u32 c_can(void) { return can_new; }
+__attribute__((noinline, used)) void c_sref(u32 flags) { sref_calls++; sref_arg = flags; sref_seq = ++seq; }
 __attribute__((noinline, used)) u32 c_new(u32 arg) { new_calls++; new_arg = arg; new_seq = ++seq; return 0x4320080; }
-__attribute__((noinline, used)) u32 c_room(u32 count, void *flags) { room_count = count; room_flags = flags; room_calls++; room_seq = ++seq; return room_ret; }
+/* stock wrapper continuation (0x40F82734): reached after the replayed `sub sp, sp, #0x40`; records x0..x3 and sp */
+__attribute__((noinline, used)) u32 c_room(u64 a0, u64 a1, u64 a2, u64 a3, u64 sp) {
+    room_args[0] = a0; room_args[1] = a1; room_args[2] = a2; room_args[3] = a3; room_sp = sp;
+    room_calls++; room_seq = ++seq; return room_ret;
+}
 __attribute__((noinline, used)) u64 c_refresh(void *ctx) { refresh_calls++; refresh_ctx = ctx; return 0x5151; }
 __attribute__((noinline, used)) void *c_child(void *ctx, u32 item, u32 kind) { child_ctx = ctx; child_item = item; child_kind = kind; return child_ret; }
 __attribute__((noinline, used)) void c_text(const char *t, u32 slot, u32 style) {
@@ -68,8 +74,9 @@ __asm__(".section .s_dt,\"ax\"\n    b c_dt\n"
         ".section .s_get,\"ax\"\n    b c_get\n"
         ".section .s_set,\"ax\"\n    b c_set\n"
         ".section .s_can,\"ax\"\n    b c_can\n"
+        ".section .s_sref,\"ax\"\n    b c_sref\n"
         ".section .s_new,\"ax\"\n    b c_new\n"
-        ".section .s_room,\"ax\"\n    b c_room\n"
+        ".section .s_room,\"ax\"\n    mov x4, sp\n    add sp, sp, #0x40\n    b c_room\n"
         ".section .s_refresh,\"ax\"\n    b c_refresh\n"
         ".section .s_child,\"ax\"\n    b c_child\n"
         ".section .s_text,\"ax\"\n    b c_text\n"
@@ -77,7 +84,7 @@ __asm__(".section .s_dt,\"ax\"\n    b c_dt\n"
         ".section .s_redraw,\"ax\"\n    b c_redraw\n"
         ".text\n");
 
-typedef u32 (*pre_fn)(u32 count, void *flags);
+typedef u32 (*pre_fn)(u64 a0, u64 a1, u64 a2, u64 a3);
 typedef u64 (*cb_fn)(void *ctx);
 #define PRE ((pre_fn)DF_PRE)
 #define TOGGLE ((cb_fn)DF_TOGGLE)
@@ -88,24 +95,27 @@ static u32 flags_word;
 static int release(u8 sw, int set, u16 y, u8 mo, u8 d, const char *name, int can) {
     SWITCH = sw; clock_set = set; year = y; month = mo; day = d; can_new = can; get_fail = 0;
     for (int i = 0; i < 6; i++) { cur_name[i] = (u8)name[i]; set_name[i] = 0xEE; }
-    set_calls = new_calls = room_calls = 0; seq = 0; new_arg = 0xEEEE; set_id = set_size = set_flag = 0;
+    set_calls = new_calls = room_calls = sref_calls = 0; seq = 0; new_arg = 0xEEEE; set_id = set_size = set_flag = 0; sref_arg = 0;
     room_ret = 0x13579BDF;
-    u32 r = PRE(0x1234, &flags_word);
-    return r == 0x13579BDF && room_calls == 1 && room_count == 0x1234 && room_flags == &flags_word;
+    u64 sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
+    u32 r = PRE(0x1234, (u64)&flags_word, 0xA5A5A5A5A5UL, 0x77);
+    return r == 0x13579BDF && room_calls == 1 && room_args[0] == 0x1234 && room_args[1] == (u64)&flags_word &&
+           room_args[2] == 0xA5A5A5A5A5UL && room_args[3] == 0x77 && room_sp == sp - 0x40;
 }
 static int changed_to(const char *want) {
     return set_calls == 1 && set_id == 0x2000600 && set_size == 6 && set_flag == 1 && eq(set_name, want, 6) &&
-           new_calls == 1 && new_arg == 0 && set_seq < new_seq && new_seq < room_seq && get_id == 0x2000600 && get_size == 6;
+           new_calls == 1 && new_arg == 0 && sref_calls == 1 && sref_arg == 0x10 && set_seq < sref_seq && sref_seq < new_seq &&
+           new_seq < room_seq && get_id == 0x2000600 && get_size == 6;
 }
-static int unchanged(void) { return set_calls == 0 && new_calls == 0; }
+static int unchanged(void) { return set_calls == 0 && new_calls == 0 && sref_calls == 0; }
 
 int main_(void) {
     static const char *months[12] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
     /* switch off: the stock check only */
-    check(release(0, 1, 2026, 11, 28, "NCZ_8", 1) && unchanged(), "switch off: stock check only, arguments and result kept");
+    check(release(0, 1, 2026, 11, 28, "NCZ_8", 1) && unchanged(), "switch off: stock wrapper only, arguments, stack and result kept");
     check(release(2, 1, 2026, 11, 28, "NCZ_8", 1) && unchanged(), "switch byte 2 (bit 0 clear): off");
     /* on */
-    check(release(1, 1, 2026, 11, 28, "NCZ_8", 1) && changed_to("NOV28\0"), "first shot of the day: name NOV28, next folder, then the stock check");
+    check(release(1, 1, 2026, 11, 28, "NCZ_8", 1) && changed_to("NOV28\0"), "first file of the day: name NOV28, storage name cache refreshed, next folder, then the stock wrapper");
     check(release(1, 1, 2026, 11, 28, "NOV28", 1) && unchanged(), "same day: nothing changes");
     check(release(1, 1, 2026, 11, 29, "NOV28", 1) && changed_to("NOV29\0"), "next day: NOV29");
     check(release(1, 1, 2026, 11, 28, "NOV2X", 1) && changed_to("NOV28\0"), "fifth character differs: change");
@@ -115,8 +125,8 @@ int main_(void) {
     check(release(1, 0, 2026, 11, 28, "NCZ_8", 1) && unchanged(), "clock not set: nothing changes");
     check(release(1, 1, 2026, 11, 28, "NCZ_8", 0) && unchanged(), "no next folder number (999): nothing changes");
     SWITCH = 1; clock_set = 1; month = 11; day = 28; can_new = 1; get_fail = 1; set_calls = new_calls = room_calls = 0;
-    PRE(5, &flags_word);
-    check(set_calls == 0 && new_calls == 0 && room_calls == 1 && room_count == 5, "folder name unreadable: nothing changes");
+    PRE(5, (u64)&flags_word, 0, 0);
+    check(set_calls == 0 && new_calls == 0 && room_calls == 1 && room_args[0] == 5, "folder name unreadable: nothing changes");
     int all = 1;
     for (int m = 1; m <= 12; m++) {
         static const u8 days[] = {1, 9, 10, 19, 20, 29, 30, 31};
