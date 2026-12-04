@@ -1,7 +1,7 @@
 /* Daily folder harness (h7): stock routines the tested code calls, the storage loop continuation 0x408642D8 and the
    stock clock-set handler 0x40CC8040 are stubs at their real 3.11 addresses. */
 ENTRY(_start)
-PHDRS { low PT_LOAD; p_redraw PT_LOAD; p_text PT_LOAD; p_content PT_LOAD; p_child PT_LOAD; p_refresh PT_LOAD; p_new PT_LOAD; p_can PT_LOAD; p_sref PT_LOAD; p_room PT_LOAD; p_clock PT_LOAD; p_cb PT_LOAD; p_cc0 PT_LOAD; p_cc1 PT_LOAD; p_dt PT_LOAD; p_get PT_LOAD; p_set PT_LOAD; }
+PHDRS { low PT_LOAD; p_redraw PT_LOAD; p_text PT_LOAD; p_content PT_LOAD; p_child PT_LOAD; p_refresh PT_LOAD; p_new PT_LOAD; p_can PT_LOAD; p_sref PT_LOAD; p_room PT_LOAD; p_clock PT_LOAD; p_cb PT_LOAD; p_cc0 PT_LOAD; p_cc1 PT_LOAD; p_dt PT_LOAD; p_get PT_LOAD; p_set PT_LOAD; p_icopy PT_LOAD; p_slot PT_LOAD; p_nbody PT_LOAD; }
 SECTIONS {
   . = 0x40000000;
   .text   : { *(.text.start) *(.text*) } :low
@@ -25,5 +25,8 @@ SECTIONS {
   .s_clock    0x40CC8040 : { *(.s_clock) } :p_clock
   .s_get      0x41012D68 : { *(.s_get) } :p_get
   .s_set      0x4101320C : { *(.s_set) } :p_set
+  .s_icopy    0x410161F0 : { *(.s_icopy) } :p_icopy
+  .s_slot     0x410157E0 : { *(.s_slot) } :p_slot
+  .s_nbody    0x408703B8 : { *(.s_nbody) } :p_nbody
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

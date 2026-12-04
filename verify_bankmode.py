@@ -159,6 +159,8 @@ def windows(version, tag, n, stock):
         'shutter display index clamp': (OV_STATE_SITE - BASE, 4),
         'shutter display colour': (OV_COLOR_SITE - BASE, 4),
         'ISO display key clamp': (OV_ISO_SITE - BASE, 4),
+        'bank copy loop: item copy call (h9)': (BC_COPY_SITE - BASE, 4),
+        'storage settings-notice handler entry (h9)': (BC_NOTICE_SITE - BASE, 4),
     }
     for k in range(64):
         e, a = struct.unpack_from('<2Q', stock, FS_MENU_TABLE - BASE + 32 * k)
@@ -299,7 +301,8 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
               {'daily folder card-mount exit', 'daily folder card-mount path B', 'daily folder card-mount path C',
                'daily folder clock-set call'} | \
               {'Auto ISO dial code', 'ISO dial routine entry', 'shutter display index clamp', 'shutter display colour',
-               'ISO display key clamp'} | set(pc)
+               'ISO display key clamp'} | \
+              {'bank copy loop: item copy call (h9)', 'storage settings-notice handler entry (h9)'} | set(pc)
     for r in report:
         if r['start'] < CODE_REGION_END and not set(r['windows']) <= code_ok:
             raise ValueError(f'unexpected code-region change: {r}')
@@ -823,10 +826,11 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
             require(a0 in reach, f'parameter page: {e0:#x} action never reaches stock {a0:#x}')
     df = verify_daily_folder(eg0, eg1, df_lo)
     ai = verify_auto_iso(eg0, eg1)
+    bc = verify_bank_carry(eg0, eg1, int(df['check'], 16))
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
     return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), stop_budget_us=budget_us if precapture else None, changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
-                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, auto_iso=ai, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
+                gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), daily_folder=df, auto_iso=ai, bank_carry=bc, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
 
 
 # h5 (= camera-tested o2): ISO held with Auto ISO on: main dial -> Auto ISO maximum, sub dial (P / A) -> minimum shutter
@@ -879,7 +883,7 @@ def verify_auto_iso(eg0, eg1):
     require(not any(eg0[AI_AREA[0]:AI_AREA[1]]), 'auto ISO area not free in the stock image')
     lo = BASE + AI_AREA[0]
     require(min(entries.values()) == lo, 'auto ISO code start')
-    hi = BASE + OV_MAP_AT
+    hi = BASE + BC_AREA[0]                    # h9: the bank carry block follows (verified on its own)
     while hi > lo and not any(eg1[hi - 4 - BASE:hi - BASE]):
         hi -= 4
     rows = disasm(eg1[lo - BASE:hi - BASE], lo)
@@ -952,9 +956,85 @@ def verify_auto_iso(eg0, eg1):
         t = _cstr(eg1, struct.unpack_from('<Q', eg1, strings + 8 * keys[key])[0])
         ev = (8 + hi_ev[t]) if t in hi_ev else math.log2(float(t) / 100)
         require(abs(ev - (c - 120) / 24) < 1 / 6, f'ISO map: {t} for maximum {c}')
+    require(not any(eg1[hi - BASE:BC_AREA[0]]), 'auto ISO area: bytes between its code and the bank carry block')
     require(not any(eg1[OV_MAP_AT + MS_COUNT:OV_ISO_MAP_AT]) and not any(eg1[OV_ISO_MAP_AT + 61:AI_AREA[1]]),
             'auto ISO area: bytes after the maps')
     return dict(entries={hex(k): hex(v) for k, v in entries.items()}, end=hex(hi), ids=sorted(map(hex, ids)))
+
+
+# h9: carrier padding follows the banks; date check after a shooting menu bank switch
+BC_AREA = (0x89D000, 0x89FF00)
+BC_TABLE_AT = 0x89D200
+BC_COPY_SITE, F_ITEM_COPY, F_SLOT_PTR = 0x410135C0, 0x410161F0, 0x410157E0
+BC_NOTICE_SITE, BC_NOTICE_STOCK = 0x408703B4, 0xF81D0FF6
+BC_SWITCHED = 0xA10002F22
+BC_TABLE = ((0x120B, 1), (0x1AC6, 3))
+
+
+def verify_bank_carry(eg0, eg1, df_check):
+    """h9 checks, independent of the builder: both sites, code shape (stock copy first with the caller's arguments,
+    carry by the stock slot lookup only), calls, stores, constants, exit with the replayed instruction, the table."""
+    w0 = struct.unpack_from('<I', eg0, BC_COPY_SITE - BASE)[0]
+    require(w0 >> 26 == 0b100101 and _branch_target(w0, BC_COPY_SITE) == F_ITEM_COPY, 'stock item-copy call differs')
+    require(struct.unpack_from('<I', eg0, BC_NOTICE_SITE - BASE)[0] == BC_NOTICE_STOCK, 'stock notice handler entry differs')
+    require(not any(eg0[BC_AREA[0]:BC_AREA[1]]), 'bank carry area not free in the stock image')
+    w1 = struct.unpack_from('<I', eg1, BC_COPY_SITE - BASE)[0]
+    require(w1 >> 26 == 0b100101, 'bank carry: item-copy site is not a call (h9)')
+    copy = _branch_target(w1, BC_COPY_SITE)
+    w1 = struct.unpack_from('<I', eg1, BC_NOTICE_SITE - BASE)[0]
+    require(w1 >> 26 == 0b000101, 'bank carry: notice handler entry is not a branch')
+    notice = _branch_target(w1, BC_NOTICE_SITE)
+    lo, hi = BASE + BC_AREA[0], BASE + BC_TABLE_AT
+    require(copy == lo and lo < notice < hi, 'bank carry: entries outside the block')
+    while hi > lo and not any(eg1[hi - 4 - BASE:hi - BASE]):
+        hi -= 4
+    rows = disasm(eg1[lo - BASE:hi - BASE], lo)
+    require(len(rows) == (hi - lo) // 4, 'bank carry code does not decode')
+    by = {a: (m, o) for a, m, o in rows}
+    first = [by[copy + 4 * k] for k in range(8)]
+    require(first == [('stp', 'x19, x30, [sp, #-0x40]!'), ('stp', 'x20, x21, [sp, #0x10]'), ('stp', 'x22, x23, [sp, #0x20]'),
+                      ('mov', 'w19, w0'), ('mov', 'w20, w1'), ('mov', 'w21, w2'), ('bl', hex(F_ITEM_COPY)), ('mov', 'w22, w0')],
+            'bank carry: stock item copy first, with the caller\'s arguments (x0..x3 untouched)')
+    rets = [a for a, m, o in rows if m == 'ret']
+    require(len(rets) == 2 and by[rets[0] - 16] == ('mov', 'w0, w22') and by[rets[1] - 12] == ('mov', 'w0, w20')
+            and rets[0] < notice < rets[1],
+            'bank carry: both wrappers return the stock result')
+    consts, calls, cur, exits = set(), [], None, []
+    for a, m, o in rows:
+        require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'bank carry code: {m} at {a:#x}')
+        if m.startswith('st') and not re.search(r'\[sp(, #-?0x[0-9a-f]+)?\]!?$', o):
+            require((m, o) in (('strb', 'w9, [x8]'), ('strb', 'wzr, [x8]'), ('strb', 'w9, [x8], #0x1')),
+                    f'bank carry code: store {m} {o} at {a:#x}')
+        if m in ('b', 'bl') or m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+            tgt = int(o.split()[-1], 16)
+            if m == 'bl' and not lo <= tgt < hi:
+                require(tgt in (F_ITEM_COPY, F_SLOT_PTR, df_check), f'bank carry code: call at {a:#x} to {tgt:#x}')
+                calls.append(tgt)
+            elif not lo <= tgt < hi:
+                require(m == 'b' and tgt == BC_NOTICE_SITE + 4 and by[a - 4] == ('str', 'x22, [sp, #-0x30]!'),
+                        f'bank carry code: branch at {a:#x} to {tgt:#x}')
+                exits.append(tgt)
+        if m == 'mov' and re.match(r'x\d+, #', o):
+            cur = int(o.split('#')[1], 16)
+        elif m == 'movk' and re.match(r'x\d+, #', o) and cur is not None:
+            parts = o.split('#')
+            cur |= int(parts[1].split(',')[0], 16) << int(parts[2])
+            if '#48' in o:
+                consts.add(cur)
+        if m == 'adr':
+            require(int(o.split()[-1], 16) == BASE + BC_TABLE_AT, f'bank carry code: adr at {a:#x}')
+    require(calls == [F_ITEM_COPY, F_SLOT_PTR, F_SLOT_PTR, df_check], f'bank carry calls {[hex(c) for c in calls]}')
+    require(exits == [BC_NOTICE_SITE + 4], 'bank carry: one way back into the stock notice handler')
+    require(consts == {BC_SWITCHED}, f'bank carry addresses {sorted(map(hex, consts))}')
+    require(('cmp', 'w23, #0x600') in by.values() and ('and', 'w23, w21, #0xffffff') in by.values(),
+            'bank carry: folder name (0x2000600) detection')
+    require(('mov', 'w12, #0x600') in by.values() and ('movk', 'w12, #0x200, lsl #16') in by.values(),
+            'bank carry: notice must carry the folder name')
+    table = b''.join(struct.pack('<2I', i, n) for i, n in BC_TABLE) + bytes(8)
+    require(eg1[BC_TABLE_AT:BC_TABLE_AT + len(table)] == table, 'bank carry table')
+    require(not any(eg1[hi - BASE:BC_TABLE_AT]) and not any(eg1[BC_TABLE_AT + len(table):BC_AREA[1]]), 'bank carry area: other bytes')
+    require(not any(eg1[0x8A2F22:0x8A2F23]), 'bank carry: switch flag not zero at boot')
+    return dict(copy=hex(copy), notice=hex(notice), end=hex(hi), table=[dict(item=hex(i), bytes=n) for i, n in BC_TABLE])
 
 
 def verify_daily_folder(eg0, eg1, df_lo):
@@ -1088,7 +1168,7 @@ def verify_daily_folder(eg0, eg1, df_lo):
             by[refresh] == ('stp', 'x19, x30, [sp, #-0x20]!') and by[refresh + 12] == ('bl', hex(DF_REFRESH_STOCK)) and
             ('bl', hex(refresh)) in [by[toggle + 4 * k] for k in range(16)] and
             ('b', hex(F_REDRAW)) in [by[toggle + 4 * k] for k in range(16)], 'refresh wrapper: stock refresh first; the toggle calls it, then the stock redraw')
-    return dict(code=hex(df_lo), end=hex(df_hi), page=hex(page), toggle=hex(toggle), refresh=hex(refresh))
+    return dict(code=hex(df_lo), end=hex(df_hi), page=hex(page), toggle=hex(toggle), refresh=hex(refresh), check=hex(chk))
 
 
 def main():

@@ -112,6 +112,36 @@ typedef u64 (*cb_fn)(void *ctx);
 #define TOGGLE ((cb_fn)DF_TOGGLE)
 #define REFRESH ((cb_fn)DF_REFRESH)
 
+
+/* ---- h9 bank carry: the stock item copy 0x410161F0, slot lookup 0x410157E0 and the notice handler body (after its
+   replayed first instruction, 0x408703B8) are stubs; slot memory is harness arrays (slots 0 live, 1..4 banks A..D) */
+static u8 m120b[5][4], m1ac6[5][4], moth[5][4];
+static u32 icopy_calls, icopy_src, icopy_dst, icopy_id, icopy_ret = 1, slot_fail = 99, nbody_calls; static u32 *icopy_chg; static void *nbody_x1;
+static u8 *slot_of(u32 slot, u32 id) {
+    u32 k = id & 0xFFFFFF;
+    if (slot > 4) return 0;
+    return k == 0x120B ? m120b[slot] : k == 0x1AC6 ? m1ac6[slot] : moth[slot];
+}
+__attribute__((noinline, used)) u32 c_icopy(u32 src, u32 dst, u32 id, u32 *chg) {
+    icopy_calls++; icopy_src = src; icopy_dst = dst; icopy_id = id; icopy_chg = chg;
+    if (icopy_ret & 1) slot_of(dst, id)[0] = slot_of(src, id)[0];
+    if (chg) *chg = 0x55;
+    return icopy_ret;
+}
+__attribute__((noinline, used)) u32 c_slot(u32 slot, u32 id, u8 **out) {
+    if (slot == slot_fail) return 0;
+    *out = slot_of(slot, id);
+    return 1;
+}
+__attribute__((noinline, used)) u32 c_nbody(u64 x0, void *x1) { nbody_calls++; nbody_x1 = x1; (void)x0; return 0x77; }
+__asm__(".section .s_icopy,\"ax\"\n    b c_icopy\n"
+        ".section .s_slot,\"ax\"\n    b c_slot\n"
+        ".section .s_nbody,\"ax\"\n    ldr x22, [sp], #0x30\n    b c_nbody\n"
+        ".text\n");
+#define SWITCHED (*(volatile u8 *)0xA10002F22UL)
+typedef u32 (*copy_fn)(u32, u32, u32, u32 *);
+typedef u32 (*notice_fn)(u64, void *);
+static void fill(u8 m[5][4], u8 base) { for (int s = 0; s < 5; s++) for (int i = 0; i < 4; i++) m[s][i] = (u8)(base + 16 * s + i); }
 /* one card mount: returns 1 when the storage loop continued */
 static int release(u8 sw, int set, u16 y, u8 mo, u8 d, const char *name, int can) {
     SWITCH = sw; clock_set = set; year = y; month = mo; day = d; can_new = can; get_fail = 0; PENDING = 0; DONE = 0;   /* each case = a fresh power-on */
@@ -221,6 +251,74 @@ int main_(void) {
     child_ret = 0;
     REFRESH(page_ctx);
     check(content_calls == 0, "row not on the page: no text");
+
+    /* ---- h9: carrier padding follows the bank copies; date check after a shooting menu bank switch ---- */
+    {
+        copy_fn COPY = (copy_fn)BC_COPY; notice_fn NOTICE = (notice_fn)BC_NOTICE;
+        u32 chg = 0;
+        fill(m120b, 0x10); fill(m1ac6, 0x80); fill(moth, 0x40); SWITCHED = 0;
+        u32 r = COPY(0, 2, 0x700120B, &chg);
+        check(r == 1 && icopy_calls == 1 && icopy_src == 0 && icopy_dst == 2 && icopy_id == 0x700120B && icopy_chg == &chg && chg == 0x55,
+              "item copy: the stock copy runs first with the caller's arguments, its result returned");
+        check(m120b[2][0] == 0x10 && m120b[2][1] == 0x11 && m120b[2][2] == 0x10 + 32 + 2 && m120b[2][3] == 0x10 + 32 + 3 && m120b[0][1] == 0x11,
+              "0x120B (folder-by-date switch) live -> bank B: value + padding byte 1 only");
+        r = COPY(3, 0, 0x4001AC6, &chg);
+        check(r == 1 && m1ac6[0][0] == 0x80 + 48 && m1ac6[0][1] == 0x80 + 49 && m1ac6[0][2] == 0x80 + 50 && m1ac6[0][3] == 0x80 + 51 && m1ac6[3][1] == 0x80 + 49,
+              "0x1AC6 (custom frame) bank C -> live: value + padding bytes 1..3");
+        r = COPY(1, 0, 0x7001209, &chg);
+        check(r == 1 && moth[0][0] == 0x40 + 16 && moth[0][1] == 0x41 && moth[0][2] == 0x42 && moth[0][3] == 0x43, "another item: stock copy only");
+        fill(m120b, 0x10); icopy_ret = 0;
+        r = COPY(0, 1, 0x700120B, &chg);
+        check(r == 0 && m120b[1][1] == 0x10 + 16 + 1, "stock copy failed: nothing carried, result 0");
+        icopy_ret = 1; slot_fail = 4;
+        r = COPY(0, 4, 0x4001AC6, &chg);
+        check(r == 1 && m1ac6[4][1] == 0x80 + 64 + 1, "destination slot lookup fails: nothing carried");
+        slot_fail = 99;
+        icopy_ret = 3; fill(m1ac6, 0x80);
+        r = COPY(0, 1, 0x4001AC6, &chg);
+        check(r == 3 && m1ac6[1][1] == 0x81, "stock result bit 0 set with other bits: carried, result passed unchanged");
+        icopy_ret = 1;
+        check(SWITCHED == 0, "no folder name copied yet: no bank switch noted");
+        COPY(0, 1, 0x2000600, &chg);
+        check(SWITCHED == 0, "folder name stored into a bank (live -> A): no switch noted");
+        COPY(2, 0, 0x2000600, &chg);
+        check(SWITCHED == 1, "folder name loaded from a bank (B -> live): bank switch noted");
+        SWITCHED = 0; icopy_ret = 0; COPY(2, 0, 0x2000600, &chg);
+        check(SWITCHED == 0, "folder name load failed: not noted");
+        icopy_ret = 1;
+        /* the storage notice after the switch: date check when the switch was noted and the notice carries the name */
+        static u32 batch[2 + 2 * 3];
+        batch[0] = 0; batch[1] = 3; batch[2] = 0x2000602; batch[3] = 1; batch[4] = 0x6000689; batch[5] = 2; batch[6] = 0x2000600; batch[7] = 3;
+        SWITCH = 1; clock_set = 1; year = 2026; month = 12; day = 4; can_new = 1; get_fail = 0;
+        for (int i = 0; i < 6; i++) cur_name[i] = (u8)"NCZ_8"[i];
+        set_calls = new_calls = sref_calls = 0; seq = 0; room_seq = 0; nbody_calls = 0; SWITCHED = 1;
+        r = NOTICE(0x1234, batch);
+        check(r == 0x77 && nbody_calls == 1 && nbody_x1 == batch && changed_to("DEC04\0") && SWITCHED == 0,
+              "notice after a bank switch, folder name in it: stock handler first, then the date check (DEC04), flag cleared");
+        set_calls = new_calls = sref_calls = 0; nbody_calls = 0; get_id = 0;
+        r = NOTICE(0x1234, batch);
+        check(r == 0x77 && nbody_calls == 1 && unchanged() && get_id == 0, "next notice, no switch noted: stock handler only");
+        batch[6] = 0x2000601; SWITCHED = 1; get_id = 0;
+        r = NOTICE(0x1234, batch);
+        check(r == 0x77 && unchanged() && get_id == 0 && SWITCHED == 1, "switch noted but the notice has no folder name: no check, flag kept");
+        batch[1] = 0; r = NOTICE(0x1234, batch);
+        check(r == 0x77 && unchanged() && SWITCHED == 1, "empty notice: no check");
+        batch[1] = 3; batch[6] = 0x2000600; SWITCH = 0; get_id = 0;
+        r = NOTICE(0x1234, batch);
+        check(unchanged() && SWITCHED == 0 && get_id == 0, "bank switched to a bank with the switch off: flag cleared, nothing changes");
+        SWITCH = 1; SWITCHED = 1; for (int i = 0; i < 6; i++) cur_name[i] = (u8)"DEC04"[i];
+        set_calls = new_calls = sref_calls = 0;
+        r = NOTICE(0x1234, batch);
+        check(unchanged() && SWITCHED == 0, "new bank already on today's name: nothing changes");
+        /* a bank switch end to end: store live -> A, load B -> live, then the notice */
+        fill(m120b, 0); fill(m1ac6, 0); m120b[0][1] = 1; m1ac6[0][1] = 4; m1ac6[0][2] = 5; m1ac6[0][3] = 3; m120b[2][1] = 0; m1ac6[2][1] = 0; m1ac6[2][2] = 0; m1ac6[2][3] = 0;
+        for (int i = 0; i < 4; i++) { m120b[1][i] = 0xEE; m1ac6[1][i] = 0xEE; }
+        COPY(0, 1, 0x700120B, &chg); COPY(0, 1, 0x4001AC6, &chg); COPY(2, 0, 0x700120B, &chg); COPY(2, 0, 0x4001AC6, &chg);
+        check(m120b[1][1] == 1 && m1ac6[1][1] == 4 && m1ac6[1][2] == 5 && m1ac6[1][3] == 3 && m120b[0][1] == 0 && m1ac6[0][1] == 0 && m1ac6[0][3] == 0,
+              "A -> B: A keeps switch ON + frame 4/5/3, live now B's (OFF, default frame)");
+        COPY(0, 2, 0x700120B, &chg); COPY(0, 2, 0x4001AC6, &chg); COPY(1, 0, 0x700120B, &chg); COPY(1, 0, 0x4001AC6, &chg);
+        check(m120b[0][1] == 1 && m1ac6[0][1] == 4 && m1ac6[0][2] == 5 && m1ac6[0][3] == 3, "B -> A: A's settings back in live");
+    }
     puts_(failures ? "SOME CHECKS FAILED\n" : "ALL CHECKS PASSED\n");
     halt(failures ? 1 : 0);
     return 0;

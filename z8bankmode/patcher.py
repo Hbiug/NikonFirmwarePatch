@@ -1638,6 +1638,10 @@ def focus_menu(img, ids, blk, at, cs):
                 cursor_table=hex(nav_va), sub_page=sub, gui_end=hex(at))
 
 
+def _bl_word(at, to):
+    return 0x94000000 | (((to - at) // 4) & 0x3FFFFFF)
+
+
 def _b_word(at, to):
     off = (to - at) // 4
     if not -(1 << 25) <= off < (1 << 25):
@@ -1831,7 +1835,8 @@ def build_main(eg, strings_context):
     iv_where = fast_interval(img, cs, cf_code)
     df_where = daily_folder(img, ids, cs, int(iv_where['end'], 16) - BASE, int(cf_where['end'], 16) - BASE)
     ai_where = auto_iso(img, cs)
-    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, daily_folder=df_where, auto_iso=ai_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
+    bc_where = bank_carry(img, cs, df_where['code'].pop('labels_raw'))
+    return img, dict(strings=ids, custom_frame=cf_where, fast_interval=iv_where, daily_folder=df_where, auto_iso=ai_where, bank_carry=bc_where, menu=where, slider=dict(sl_where, wrapper=hex(blk.labels['sl_wrap']),
                                                           text=hex(blk.labels['sl_text'])),
                      focus_end=dict(fs_where, end_bytes=[hex(FS_END0 + REL_SLOT_STEP * k) for k in range(4)],
                                                      frame_site=hex(FS_FRAME_SITE), start_site=hex(FS_START_SITE),
@@ -2781,11 +2786,157 @@ def daily_folder(img, ids, cs, code_at, rec_at):
     img.put(DF_CLOCK_SITE - BASE, struct.pack('<I', _b_word(DF_CLOCK_SITE, code.labels['df_clock'])),
             'clock-set message -> df_clock (pending check after the stock handler)', expect=struct.pack('<I', DF_CLOCK_STOCK))
     return dict(code=dict(at=hex(va(code_at)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
+                          labels_raw=dict(code.labels),
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
                 data=hex(va(data_at)), rows=hex(va(rows_at)), table=hex(va(table_at)), pointers=hex(va(evptr_at)),
                 page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(DF_MOUNT_SITE), hex(DF_MOUNT_B), hex(DF_MOUNT_C), hex(DF_CLOCK_SITE)], pending=hex(DF_PENDING), done=hex(DF_DONE),
                 end=hex(va(at)))
 
+
+
+# ---- h9: our settings follow the banks ------------------------------------------------------------------------------
+# Every bank operation (shooting menu / Custom Settings bank switch: store into the bank left, load the new one; copy
+# bank; the extended stash) goes through the copy API 0x41013A14(src slot, dst slot, list, count) -> 0x41013578, whose
+# loop copies each listed item with 0x410161F0(src, dst, id, &changed) (its only caller: `bl` at 0x410135C0).  That
+# copy is by item TYPE (1 / 2 / 4 bytes, or the blob size), so the padding bytes this patch keeps settings in are never
+# copied: the settings were global.  bc_copy replaces the call: the stock copy first, then, for the carrier items in
+# BC_TABLE, the same padding bytes from the source slot to the destination slot (addresses from the stock slot lookup
+# 0x410157E0(slot, id, &ptr), the one 0x410161F0 uses).  Carriers: 0x120B (shooting menu list) padding byte 1 = the
+# "Name folders by date" switch; 0x1AC6 (Custom Settings list) padding bytes 1..3 = the custom frame.  Not covered: the
+# bank reset (0x41016760 path) and Save / Load menu settings.
+# The folder name 0x2000600 is itself a shooting menu bank setting: when a bank load copies it into the live slot
+# (dst 0 from a bank slot), bc_copy sets BC_SWITCHED.  The storage code's settings-notice handler 0x408703B4 (its entry
+# replaced by `b bc_notice`; the stock body runs first) then runs the date check if that flag is set and the notice
+# carries the folder name (the bank switch's notice lists the whole shooting menu list), i.e. after the switch has
+# been committed and announced, the same moment the stock code takes over the new bank's folder name.
+BC_AT, BC_LIMIT = 0x89D000, 0x89FF00          # free text after the Auto ISO code (copied, executable)
+BC_COPY_SITE, F_ITEM_COPY, F_SLOT_PTR = 0x410135C0, 0x410161F0, 0x410157E0
+BC_NOTICE_SITE, BC_NOTICE_STOCK = 0x408703B4, 0xF81D0FF6   # str x22, [sp, #-0x30]!
+BC_SWITCHED = DF_PENDING + 2                  # zero gap, 0 at boot
+BC_TABLE = ((0x120B, 1), (0x1AC6, 3))         # carrier item (low 24 bits), bytes after its value (from byte 1)
+BC_TABLE_OFF = 0x200                          # the table: {u32 item, u32 bytes} ..., {0, 0}
+
+
+def bc_code(cs, at, df_check):
+    b = Block(at)
+    b.labels['bc_table'] = at + BC_TABLE_OFF
+    # bc_copy(src, dst, id, &changed): stock item copy, then the carrier's padding bytes
+    b.label('bc_copy')
+    b.stp_pre(19, 30, -0x40)
+    b.stp(20, 21, 0x10)
+    b.stp(22, 23, 0x20)
+    b.mov_wr(19, 0)
+    b.mov_wr(20, 1)
+    b.mov_wr(21, 2)
+    b.bl(F_ITEM_COPY)
+    b.mov_wr(22, 0)
+    b.tbz_w(22, 0, 'bc_out')
+    _r(b, 0x12005EB7, 'and w23, w21, #0xffffff')
+    b.cbnz_w(20, 'bc_carry')                  # loaded into the live slot ...
+    b.cbz_w(19, 'bc_carry')                   # ... from a bank slot ...
+    b.cmp_wi(23, ID_FOLDER_NAME & 0xFFF)      # ... the folder name (0x2000600: low 24 bits 0x600)
+    b.b_cond('ne', 'bc_carry')
+    b.mov_x64(8, BC_SWITCHED)
+    b.mov_w(9, 1)
+    b.strb_w(9, 8)
+    b.label('bc_carry')
+    b.adr(10, 'bc_table')
+    b.label('bc_find')
+    b.ldr_w(9, 10)
+    b.cbz_w(9, 'bc_out')
+    b.cmp_w(9, 23)
+    b.b_cond('eq', 'bc_found')
+    b.add_xi(10, 10, 8)
+    b.b('bc_find')
+    b.label('bc_found')
+    b.ldr_w(23, 10, 4)                        # byte count
+    b.mov_wr(0, 19)
+    b.mov_wr(1, 21)
+    b.add_xi(2, 31, 0x30)
+    b.bl(F_SLOT_PTR)
+    b.tbz_w(0, 0, 'bc_out')
+    b.mov_wr(0, 20)
+    b.mov_wr(1, 21)
+    b.add_xi(2, 31, 0x38)
+    b.bl(F_SLOT_PTR)
+    b.tbz_w(0, 0, 'bc_out')
+    b.ldr_x(10, 31, 0x30)
+    b.ldr_x(8, 31, 0x38)
+    b.add_xi(10, 10, 1)
+    b.add_xi(8, 8, 1)
+    b.label('bc_loop')
+    b.ldrb_post(9, 10, 1)
+    b.strb_post(9, 8, 1)
+    b.subs_wi(23, 23, 1)
+    b.b_cond('ne', 'bc_loop')
+    b.label('bc_out')
+    b.mov_wr(0, 22)
+    b.ldp(22, 23, 0x20)
+    b.ldp(20, 21, 0x10)
+    b.ldp_post(19, 30, 0x40)
+    b.ret()
+    # bc_notice(x0, batch {.., u32 count @4, {u32 id, u32 value} @8 ...}): stock handler, then the date check after a
+    # shooting menu bank switch
+    b.label('bc_notice')
+    b.stp_pre(19, 30, -0x20)
+    b.stp(20, 21, 0x10)
+    b.mov_x(19, 1)
+    b.bl('bc_notice_stock')
+    b.mov_wr(20, 0)
+    b.mov_x64(8, BC_SWITCHED)
+    b.ldrb_w(9, 8)
+    b.cbz_w(9, 'bn_out')
+    b.ldr_w(10, 19, 4)
+    b.add_xi(11, 19, 8)
+    b.mov_w(12, ID_FOLDER_NAME & 0xFFFF)
+    b.movk_w16(12, ID_FOLDER_NAME >> 16)
+    b.label('bn_find')
+    b.cbz_w(10, 'bn_out')
+    b.ldr_w(9, 11)
+    b.cmp_w(9, 12)
+    b.b_cond('eq', 'bn_hit')
+    b.add_xi(11, 11, 8)
+    b.subs_wi(10, 10, 1)
+    b.b('bn_find')
+    b.label('bn_hit')
+    b.strb_w(31, 8)
+    b.bl(df_check)
+    b.label('bn_out')
+    b.mov_wr(0, 20)
+    b.ldp(20, 21, 0x10)
+    b.ldp_post(19, 30, 0x20)
+    b.ret()
+    b.label('bc_notice_stock')                # the stock handler, first instruction replayed
+    _r(b, BC_NOTICE_STOCK, 'str x22, [sp, #-0x30]!')
+    b.b(BC_NOTICE_SITE + 4)
+    listing = b.listing(cs)
+    for index, text in getattr(b, 'expect', {}).items():
+        if _norm(listing[index][2]) != _norm(text):
+            raise ValueError(f'bank carry raw word {index}: {listing[index][2]!r} != {text!r}')
+    return b, b.bytes(), listing
+
+
+def bank_carry(img, cs, df_labels):
+    """h9: the "Name folders by date" switch and the custom frame follow their banks; date check after a shooting menu
+    bank switch (see BC_* above)."""
+    code, code_bytes, listing = bc_code(cs, va(BC_AT), df_labels['df_check'])
+    require(len(code_bytes) <= BC_TABLE_OFF, 'bank carry code too large')
+    table = b''.join(struct.pack('<2I', i, n) for i, n in BC_TABLE) + bytes(8)
+    require(img.u32(BC_COPY_SITE - BASE) == _bl_word(BC_COPY_SITE, F_ITEM_COPY), 'stock item-copy call differs')
+    require(img.u32(BC_NOTICE_SITE - BASE) == BC_NOTICE_STOCK, 'stock storage notice handler entry differs')
+    require(not any(img.old[BC_SWITCHED - 0xA10002F00 + 0x8A2F00:][:1]), 'bank-switch flag not in the zero gap')
+    img.put(BC_AT, code_bytes, 'code: bank carry (padding of 0x120B / 0x1AC6 copied with bank copies) + date check '
+            'after a shooting menu bank switch', expect_zero=True)
+    img.put(BC_AT + BC_TABLE_OFF, table, 'bank carry: carrier table {item, padding bytes}', expect_zero=True)
+    img.put(BC_COPY_SITE - BASE, struct.pack('<I', _bl_word(BC_COPY_SITE, code.labels['bc_copy'])),
+            'bank copy loop: item copy -> bc_copy (carrier padding follows)', expect=struct.pack('<I', _bl_word(BC_COPY_SITE, F_ITEM_COPY)))
+    img.put(BC_NOTICE_SITE - BASE, struct.pack('<I', _b_word(BC_NOTICE_SITE, code.labels['bc_notice'])),
+            'storage settings-notice handler -> bc_notice (date check after a shooting menu bank switch)',
+            expect=struct.pack('<I', BC_NOTICE_STOCK))
+    return dict(code=dict(at=hex(va(BC_AT)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
+                          listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
+                table_at=hex(va(BC_AT + BC_TABLE_OFF)), sites=[hex(BC_COPY_SITE), hex(BC_NOTICE_SITE)], switched=hex(BC_SWITCHED),
+                table=[dict(item=hex(i), bytes=n) for i, n in BC_TABLE])
 
 # ---- Auto ISO dials (h5) -----------------------------------------------------------------------------------------
 # h5: with the ISO button (or any button assigned the ISO function) held and Auto ISO on (photo), the main dial edits
