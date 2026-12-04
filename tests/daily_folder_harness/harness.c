@@ -16,6 +16,11 @@ typedef unsigned long u64;
 #define SWITCH (*(volatile u8 *)0xA03D5C029UL)
 #define PENDING (*(volatile u8 *)0xA10002F20UL)
 #define DONE (*(volatile u8 *)0xA10002F21UL)     /* h8: set by the first mount after power-on */
+#define GUI_DONE (*(volatile u8 *)0xA10002F23UL) /* i1: set once the shooting-screen tick has run the check */
+#define ST_MOUNT (*(volatile u8 *)0xA10002F24UL)
+#define ST_CLOCK (*(volatile u8 *)0xA10002F25UL)
+#define ST_GUI (*(volatile u8 *)0xA10002F26UL)
+#define ON_TEXT ((volatile u8 *)0xA100038D0UL)
 
 static void putc_(char c) { UART = (u32)c; }
 static void puts_(const char *s) { while (*s) putc_(*s++); }
@@ -134,9 +139,13 @@ __attribute__((noinline, used)) u32 c_slot(u32 slot, u32 id, u8 **out) {
     return 1;
 }
 __attribute__((noinline, used)) u32 c_nbody(u64 x0, void *x1) { nbody_calls++; nbody_x1 = x1; (void)x0; return 0x77; }
+static u32 tick_calls; static u64 tick_x0, tick_x1;
+__attribute__((noinline, used)) u32 c_tickbody(u64 x0, u64 x1) { tick_calls++; tick_x0 = x0; tick_x1 = x1; return 0x99; }
+typedef u32 (*tick_fn)(u64, u64);
 __asm__(".section .s_icopy,\"ax\"\n    b c_icopy\n"
         ".section .s_slot,\"ax\"\n    b c_slot\n"
         ".section .s_nbody,\"ax\"\n    ldr x22, [sp], #0x30\n    b c_nbody\n"
+        ".section .s_tick,\"ax\"\n    ldr x20, [sp], #0x20\n    b c_tickbody\n"
         ".text\n");
 #define SWITCHED (*(volatile u8 *)0xA10002F22UL)
 typedef u32 (*copy_fn)(u32, u32, u32, u32 *);
@@ -152,8 +161,8 @@ static int release(u8 sw, int set, u16 y, u8 mo, u8 d, const char *name, int can
 }
 static int changed_to(const char *want) {
     return set_calls == 1 && set_id == 0x2000600 && set_size == 6 && set_flag == 1 && eq(set_name, want, 6) &&
-           new_calls == 1 && new_arg == 0 && sref_calls == 1 && sref_arg == 0x10 && set_seq < sref_seq && sref_seq < new_seq &&
-           (room_seq == 0 || new_seq < room_seq) && get_id == 0x2000600 && get_size == 6;
+           new_calls == 0 && sref_calls == 1 && sref_arg == 0x10 && set_seq < sref_seq &&      /* i1: rename only */
+           (room_seq == 0 || sref_seq < room_seq) && get_id == 0x2000600 && get_size == 6;
 }
 static int unchanged(void) { return set_calls == 0 && new_calls == 0 && sref_calls == 0; }
 
@@ -171,7 +180,7 @@ int main_(void) {
     check(release(1, 1, 2027, 11, 28, "NOV28", 1) && unchanged(), "same day of another year: name already NOV28 (no year in five characters)");
     check(release(3, 1, 2026, 1, 1, "DEC31", 1) && changed_to("JAN01\0"), "switch byte 3 (bit 0 set): on; JAN01");
     check(release(1, 0, 2026, 11, 28, "NCZ_8", 1) && unchanged() && PENDING == 1, "clock not set: nothing changes, pending");
-    check(release(1, 1, 2026, 11, 28, "NCZ_8", 0) && unchanged(), "no next folder number (999): nothing changes");
+    check(release(1, 1, 2026, 11, 28, "NCZ_8", 0) && changed_to("NOV28\0"), "i1: renamed whatever the folder number (rename only, number kept)");
     SWITCH = 1; clock_set = 1; month = 11; day = 28; can_new = 1; get_fail = 1; set_calls = new_calls = room_calls = 0;
     PENDING = 0; DONE = 0; mount_call(DF_PRE);
     check(set_calls == 0 && new_calls == 0 && room_calls == 1 && PENDING == 0, "folder name unreadable: nothing changes");
@@ -318,6 +327,49 @@ int main_(void) {
               "A -> B: A keeps switch ON + frame 4/5/3, live now B's (OFF, default frame)");
         COPY(0, 2, 0x700120B, &chg); COPY(0, 2, 0x4001AC6, &chg); COPY(1, 0, 0x700120B, &chg); COPY(1, 0, 0x4001AC6, &chg);
         check(m120b[0][1] == 1 && m1ac6[0][1] == 4 && m1ac6[0][2] == 5 && m1ac6[0][3] == 3, "B -> A: A's settings back in live");
+    }
+
+    /* ---- i1: status codes of the startup checks, the shooting-screen tick check and the row readout ---- */
+    {
+        tick_fn TICK = (tick_fn)BC_TICK;
+        release(1, 1, 2026, 12, 4, "NCZ_8", 1);
+        check(ST_MOUNT == 6, "card-mount check status: 6 renamed");
+        release(1, 1, 2026, 12, 4, "DEC04", 1);
+        check(ST_MOUNT == 5, "status 5: already today's name");
+        release(0, 1, 2026, 12, 4, "NCZ_8", 1);
+        check(ST_MOUNT == 1, "status 1: switch off");
+        release(1, 0, 2026, 12, 4, "NCZ_8", 1);
+        check(ST_MOUNT == 2 && PENDING == 1, "status 2: clock not set (pending)");
+        clock_set = 1; set_calls = new_calls = sref_calls = 0; seq = 0; room_seq = 0;
+        CLOCK(0x5555);
+        check(ST_CLOCK == 6 && changed_to("DEC04\0"), "clock-set check status: 6 renamed");
+        release(1, 1, 2026, 13, 4, "NCZ_8", 1);
+        check(ST_MOUNT == 3, "status 3: date out of range");
+        SWITCH = 1; clock_set = 1; month = 12; day = 4; get_fail = 1; DONE = 0; PENDING = 0; mount_call(DF_PRE);
+        check(ST_MOUNT == 4, "status 4: folder name unreadable");
+        get_fail = 0;
+        /* first shooting-screen tick after power-on */
+        GUI_DONE = 0; ST_MOUNT = 0; ST_CLOCK = 0; ST_GUI = 0; for (int i = 0; i < 8; i++) ON_TEXT[i] = 0xEE;
+        SWITCH = 1; clock_set = 1; year = 2026; month = 12; day = 4;
+        for (int i = 0; i < 6; i++) cur_name[i] = (u8)"DEC03"[i];
+        set_calls = new_calls = sref_calls = 0; seq = 0; room_seq = 0; tick_calls = 0;
+        u32 r = TICK(0x1234, 0x5678);
+        check(r == 0x99 && tick_calls == 1 && tick_x0 == 0x1234 && tick_x1 == 0x5678 && changed_to("DEC04\0") && ST_GUI == 6 && GUI_DONE == 1,
+              "first tick: date check (renamed DEC03 -> DEC04), then the stock tick with its arguments");
+        check(ON_TEXT[2] == ' ' && ON_TEXT[3] == '0' && ON_TEXT[4] == '0' && ON_TEXT[5] == '6' && ON_TEXT[6] == 0 && ON_TEXT[7] == 0xEE,
+              "readout: ON text becomes ON 006 (mount, clock, tick)");
+        set_calls = 0; get_id = 0; tick_calls = 0;
+        r = TICK(1, 2);
+        check(r == 0x99 && tick_calls == 1 && set_calls == 0 && get_id == 0, "later ticks: stock tick only");
+        GUI_DONE = 0; clock_set = 0; ST_MOUNT = 2; ST_CLOCK = 0; get_id = 0; set_calls = 0;
+        TICK(0, 0);
+        check(ST_GUI == 2 && GUI_DONE == 0 && set_calls == 0 && ON_TEXT[3] == '2' && ON_TEXT[5] == '2', "tick before the clock: status 2, tried again next tick");
+        clock_set = 1; for (int i = 0; i < 6; i++) cur_name[i] = (u8)"NCZ_8"[i];
+        set_calls = new_calls = sref_calls = 0; seq = 0; room_seq = 0;
+        TICK(0, 0);
+        check(changed_to("DEC04\0") && ST_GUI == 6 && GUI_DONE == 1, "next tick with the clock set: renamed, done");
+        GUI_DONE = 0; SWITCH = 0; set_calls = 0; TICK(0, 0);
+        check(ST_GUI == 1 && GUI_DONE == 1 && set_calls == 0, "tick with the switch off: status 1, done");
     }
     puts_(failures ? "SOME CHECKS FAILED\n" : "ALL CHECKS PASSED\n");
     halt(failures ? 1 : 0);

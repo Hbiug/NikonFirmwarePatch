@@ -21,7 +21,7 @@ BASE = 0x40160000
 SLICES = [(0x40A02000, 0x40A02F00), (0x40A03000, 0x40A04000), (0x409FD000, 0x409FE000)]
 SITE, CLOCK_SITE, REFRESH_STOCK = 0x4086405C, 0x40CC8610, 0x40602C94
 SITE_B, SITE_C = 0x408641D4, 0x4086AADC
-BC_COPY_SITE, BC_NOTICE_SITE = 0x410135C0, 0x408703B4
+BC_COPY_SITE, BC_NOTICE_SITE, BC_TICK_SITE = 0x410135C0, 0x408703B4, 0x40407718
 PAGE_PTR = pm.STATE_TABLE + pm.STATE_SIZE * 0x1E + 0x50
 CALLBACK = 0xA028E68A0 - 0xA02808000 + 0x4B13000 + 32
 
@@ -55,6 +55,8 @@ def entries(eg):
     entries.bc_copy = tgt(BC_COPY_SITE)
     w = struct.unpack_from('<I', eg, BC_NOTICE_SITE - BASE)[0]
     entries.bc_notice = tgt(BC_NOTICE_SITE) if w >> 26 == 0b000101 else 0x40000000   # stock: no hook -> fault (negative control)
+    w = struct.unpack_from('<I', eg, BC_TICK_SITE - BASE)[0]
+    entries.bc_tick = tgt(BC_TICK_SITE) if w >> 26 == 0b000101 else 0x40000000
     return pre, clock, toggle, refresh
 
 
@@ -72,7 +74,7 @@ def main():
         run = lambda *c: subprocess.run(c, check=True)
         run('clang', '--target=aarch64-none-elf', '-O1', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
             '-mgeneral-regs-only', '-mstrict-align', '-fno-pic', '-fno-asynchronous-unwind-tables',
-            f'-DDF_PRE={pre:#x}UL', f'-DDF_CLOCK={clock:#x}UL', f'-DDF_MOUNT_B={entries.b:#x}UL', f'-DDF_MOUNT_C={entries.c:#x}UL', f'-DBC_COPY={entries.bc_copy:#x}UL', f'-DBC_NOTICE={entries.bc_notice:#x}UL', f'-DDF_TOGGLE={toggle:#x}UL', f'-DDF_REFRESH={refresh:#x}UL', '-c',
+            f'-DDF_PRE={pre:#x}UL', f'-DDF_CLOCK={clock:#x}UL', f'-DDF_MOUNT_B={entries.b:#x}UL', f'-DDF_MOUNT_C={entries.c:#x}UL', f'-DBC_COPY={entries.bc_copy:#x}UL', f'-DBC_NOTICE={entries.bc_notice:#x}UL', f'-DBC_TICK={entries.bc_tick:#x}UL', f'-DDF_TOGGLE={toggle:#x}UL', f'-DDF_REFRESH={refresh:#x}UL', '-c',
             str(HERE / 'harness.c'), '-o', str(d / 'h.o'))
         run('ld.lld', '-T', str(HERE / 'link.ld'), '-o', str(d / 'h.elf'), str(d / 'h.o'))
         loaders = []
