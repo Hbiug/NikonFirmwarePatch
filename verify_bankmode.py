@@ -86,6 +86,7 @@ DF_MOUNT_B, DF_MOUNT_B_STOCK = 0x408641D4, 0xB94027E0           # ldr w0, [sp, #
 DF_MOUNT_C, DF_MOUNT_C_STOCK, DF_MOUNT_C_TAKEN = 0x4086AADC, 0x350000F5, 0x4086AAF8   # cbnz w21, 0x4086aaf8
 DF_CLOCK_SITE, DF_CLOCK_STOCK, F_CLOCK_SET = 0x40CC8610, 0x17FFFE8C, 0x40CC8040
 DF_PENDING = 0xA10002F20
+DF_DONE = DF_PENDING + 1      # h8: set by the first card mount after power-on; later mounts skip the check
 F_ROOM, F_CAN_NEW, F_NEW_FOLDER, F_DATETIME = 0x4086A0CC, 0x4086A048, 0x40869F64, 0x40CC7B64
 F_GET_BYTES, F_SET_BYTES = 0x41012D68, 0x4101320C
 F_STORAGE_REFRESH = 0x408643D4
@@ -989,8 +990,8 @@ def verify_daily_folder(eg0, eg1, df_lo):
         if m.startswith('st') and 'sp' not in o:
             require(re.fullmatch(r'(w9|wzr), \[x8\]', o) and m == 'strb', f'daily folder code: store {m} {o} at {a:#x}')
     require(seen_calls == calls, f'daily folder code: calls {sorted(hex(c) for c in seen_calls)}')
-    require(consts == {DF_RAM, DF_FILE, DF_PENDING}, f'daily folder code: addresses {[hex(c) for c in consts]}')
-    require(not any(eg1[0x8A2F20:0x8A2F24]), 'daily folder: pending flag not zero at boot')
+    require(consts == {DF_RAM, DF_FILE, DF_PENDING, DF_DONE}, f'daily folder code: addresses {[hex(c) for c in consts]}')
+    require(not any(eg1[0x8A2F20:0x8A2F24]), 'daily folder: pending / done bytes not zero at boot')
     require(eg1[DF_FILE - BASE:DF_FILE - BASE + 23] == b'DcfRecordControlInfo.c\0', 'daily folder: source-name argument')
     at = 0x3ED462C + (0xA03D5C028 - 0xA03D5BFFC)
     require(eg0[at:at + 4] == b'\x01\0\0\0' and eg1[at:at + 4] == b'\x01\0\0\0', 'daily folder: switch padding default')
@@ -1010,6 +1011,13 @@ def verify_daily_folder(eg0, eg1, df_lo):
     c1 = at(1, ec)
     require(at(0, ec) == ('bl', hex(mc)) and c1[0] == 'cbnz' and c1[1].startswith('w21, ') and at(2, ec) == ('b', hex(DF_MOUNT_C + 4))
             and by[int(c1[1].split()[-1], 16)] == ('b', hex(DF_MOUNT_C_TAKEN)), 'daily folder: mount entry C (replayed cbnz w21)')
+    # h8: first mount since power-on only: done byte tested, set, then the h7 check
+    g = [at(k, mc) for k in range(9)]
+    gv = int(g[0][1].split('#')[1], 16) | sum(int(g[k][1].split('#')[1].split(',')[0], 16) << int(g[k][1].split('#')[2]) for k in (1, 2, 3))
+    require(g[0][0] == 'mov' and g[0][1].startswith('x8, #') and all(g[k][0] == 'movk' and g[k][1].startswith('x8, #') for k in (1, 2, 3))
+            and gv == DF_DONE and g[4] == ('ldrb', 'w9, [x8]') and g[5] == ('cbz', f'w9, {hex(mc + 28)}') and g[6] == ('ret', '')
+            and g[7] == ('mov', 'w9, #0x1') and g[8] == ('strb', 'w9, [x8]'), 'daily folder: mount check runs on the first mount only (done byte)')
+    mc += 36
     m0 = [at(k, mc) for k in range(11)]
     require(m0[0] == ('stp', 'x29, x30, [sp, #-0x10]!') and m0[1][0] == 'bl' and m0[2] == ('cmp', 'w0, #0x1') and
             m0[3][0] == 'b.ne' and m0[8] == ('mov', 'w9, #0x1') and m0[9] == ('strb', 'w9, [x8]') and

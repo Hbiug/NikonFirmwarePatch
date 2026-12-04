@@ -15,6 +15,7 @@ typedef unsigned long u64;
 #define UART (*(volatile u32 *)0x09000000UL)
 #define SWITCH (*(volatile u8 *)0xA03D5C029UL)
 #define PENDING (*(volatile u8 *)0xA10002F20UL)
+#define DONE (*(volatile u8 *)0xA10002F21UL)     /* h8: set by the first mount after power-on */
 
 static void putc_(char c) { UART = (u32)c; }
 static void puts_(const char *s) { while (*s) putc_(*s++); }
@@ -113,7 +114,7 @@ typedef u64 (*cb_fn)(void *ctx);
 
 /* one card mount: returns 1 when the storage loop continued */
 static int release(u8 sw, int set, u16 y, u8 mo, u8 d, const char *name, int can) {
-    SWITCH = sw; clock_set = set; year = y; month = mo; day = d; can_new = can; get_fail = 0; PENDING = 0;
+    SWITCH = sw; clock_set = set; year = y; month = mo; day = d; can_new = can; get_fail = 0; PENDING = 0; DONE = 0;   /* each case = a fresh power-on */
     for (int i = 0; i < 6; i++) { cur_name[i] = (u8)name[i]; set_name[i] = 0xEE; }
     set_calls = new_calls = room_calls = sref_calls = clock_calls = 0; seq = 0; new_arg = 0xEEEE; set_id = set_size = set_flag = 0; sref_arg = 0;
     mount_call(DF_PRE);
@@ -142,7 +143,7 @@ int main_(void) {
     check(release(1, 0, 2026, 11, 28, "NCZ_8", 1) && unchanged() && PENDING == 1, "clock not set: nothing changes, pending");
     check(release(1, 1, 2026, 11, 28, "NCZ_8", 0) && unchanged(), "no next folder number (999): nothing changes");
     SWITCH = 1; clock_set = 1; month = 11; day = 28; can_new = 1; get_fail = 1; set_calls = new_calls = room_calls = 0;
-    PENDING = 0; mount_call(DF_PRE);
+    PENDING = 0; DONE = 0; mount_call(DF_PRE);
     check(set_calls == 0 && new_calls == 0 && room_calls == 1 && PENDING == 0, "folder name unreadable: nothing changes");
     /* clock not set at the card mount: pending, then the clock-set message runs the check after the stock handler */
     check(release(1, 0, 2026, 12, 4, "NCZ_8", 1) && unchanged() && PENDING == 1, "card mounted before the clock: nothing yet, check pending");
@@ -159,19 +160,36 @@ int main_(void) {
     check(release(0, 0, 2026, 12, 4, "NCZ_8", 1) && PENDING == 0, "switch off and no clock at the mount: nothing pending");
     /* the other two card-mount paths: same check, their own replayed instruction */
     release(0, 1, 2026, 12, 4, "NCZ_8", 1);
-    SWITCH = 1; seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0;
+    SWITCH = 1; seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0; DONE = 0;
     mount_call2(DF_MOUNT_B, 0, 0x5A5A1234);
     check(cont_hit == 2 && (u32)cont_w0 == 0x5A5A1234 && changed_to("DEC04\0"), "path B: check, then the replayed ldr w0, [sp, #0x24]");
     for (int i = 0; i < 6; i++) cur_name[i] = (u8)"NCZ_8"[i];
-    seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0;
+    seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0; DONE = 0;
     mount_call2(DF_MOUNT_C, 0, 0);
     check(cont_hit == 3 && changed_to("DEC04\0"), "path C, w21 = 0: check, then falls through (0x4086AAE0)");
-    seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0;
+    seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0; DONE = 0;
     mount_call2(DF_MOUNT_C, 7, 0);
     check(cont_hit == 4, "path C, w21 != 0: branch taken (0x4086AAF8)");
-    SWITCH = 0; cont_hit = 0; set_calls = 0;
+    SWITCH = 0; cont_hit = 0; set_calls = 0; DONE = 0;
     mount_call2(DF_MOUNT_B, 0, 0x77);
     check(cont_hit == 2 && (u32)cont_w0 == 0x77 && set_calls == 0, "path B, switch off: replayed instruction only");
+    /* h8: only the first card mount after power-on runs the check */
+    check(release(1, 1, 2026, 12, 4, "NCZ_8", 1) && changed_to("DEC04\0") && DONE == 1, "first mount after power-on: check runs, done byte set");
+    day = 5; seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = room_calls = 0; get_id = 0;
+    mount_call(DF_PRE);
+    check(unchanged() && room_calls == 1 && get_id == 0 && DONE == 1, "later mount (card inserted), new day: no check, back to the storage loop");
+    cont_hit = 0; set_calls = 0; get_id = 0;
+    mount_call2(DF_MOUNT_B, 0, 0x3C3C);
+    check(cont_hit == 2 && (u32)cont_w0 == 0x3C3C && set_calls == 0 && get_id == 0, "later mount, path B: replayed instruction only");
+    cont_hit = 0; mount_call2(DF_MOUNT_C, 0, 0);
+    int c3 = cont_hit; cont_hit = 0; mount_call2(DF_MOUNT_C, 5, 0);
+    check(c3 == 3 && cont_hit == 4 && set_calls == 0 && get_id == 0, "later mount, path C: replayed cbnz only (both ways)");
+    check(release(0, 1, 2026, 12, 4, "NCZ_8", 1) && unchanged() && DONE == 1, "switch off at the first mount: done anyway");
+    SWITCH = 1; set_calls = room_calls = 0; get_id = 0; mount_call(DF_PRE);
+    check(unchanged() && room_calls == 1 && get_id == 0, "switched on after power-on: nothing until the next power-on");
+    check(release(1, 0, 2026, 12, 4, "NCZ_8", 1) && PENDING == 1 && DONE == 1, "first mount before the clock: pending, done");
+    PENDING = 0; clock_set = 1; set_calls = room_calls = 0; get_id = 0; mount_call(DF_PRE);
+    check(unchanged() && PENDING == 0 && get_id == 0, "later mount while waiting for the clock: no second check, nothing pending again");
     int all = 1;
     for (int m = 1; m <= 12; m++) {
         static const u8 days[] = {1, 9, 10, 19, 20, 29, 30, 31};

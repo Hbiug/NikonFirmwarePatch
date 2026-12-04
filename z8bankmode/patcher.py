@@ -2515,12 +2515,15 @@ DF_FILE_SITE, DF_FILE_STOCK = 0x40F82730, 0xD10103FF   # h6 hook (file-creation 
 #   B 0x408641D4 `ldr w0, [sp, #0x24]` (storage loop, another card case; runs at power-on in the emulator)
 #   C 0x4086AADC `cbnz w21, 0x4086AAF8` (0x4086A8F4, called from the loop; runs at power-on in the emulator)
 # Clock-set message (type 3) 0x40CC85F0 tail-calls 0x40CC8040 at 0x40CC8610 -> df_clock (stock call, then the pending
-# check).  Pending flag: zero-gap RAM (0 at boot).
+# check).  Pending flag: zero-gap RAM (0 at boot).  h8: only the FIRST mount after power-on runs the check (done byte
+# next to the pending flag, also 0 at boot): a card inserted later never renames the shared folder name, so a write
+# still going to the other slot can never see the name change.
 DF_MOUNT_SITE, DF_MOUNT_STOCK, DF_MOUNT_BACK = 0x4086405C, 0x1400009F, 0x408642D8
 DF_MOUNT_B, DF_MOUNT_B_STOCK = 0x408641D4, 0xB94027E0
 DF_MOUNT_C, DF_MOUNT_C_STOCK, DF_MOUNT_C_TAKEN = 0x4086AADC, 0x350000F5, 0x4086AAF8
 DF_CLOCK_SITE, DF_CLOCK_STOCK, F_CLOCK_SET = 0x40CC8610, 0x17FFFE8C, 0x40CC8040
 DF_PENDING = 0xA10002F20
+DF_DONE = DF_PENDING + 1                      # 1 once a mount has run the check (first mount after power-on)
 F_ROOM, F_CAN_NEW, F_NEW_FOLDER = 0x4086A0CC, 0x4086A048, 0x40869F64
 F_STORAGE_REFRESH, DF_REFRESH_NAME = 0x408643D4, 0x10   # locked storage-settings refresh; flag 0x10: folder name cache
 F_DATETIME = 0x40CC7B64                        # (NULL, out) -> 1 clock set; out: u16 year, u8 month 1..12, u8 day 1..31, ...
@@ -2549,7 +2552,14 @@ def df_code(cs, at, data_at):
     b.b(DF_MOUNT_C + 4)
     b.label('dm_c_taken')
     b.b(DF_MOUNT_C_TAKEN)
-    b.label('df_mount_check')                 # the check; clock not set -> pending
+    b.label('df_mount_check')                 # first mount since power-on only: the check; clock not set -> pending
+    b.mov_x64(8, DF_DONE)
+    b.ldrb_w(9, 8)
+    b.cbz_w(9, 'dm_first')
+    b.ret()
+    b.label('dm_first')
+    b.mov_w(9, 1)
+    b.strb_w(9, 8)
     b.stp_pre(29, 30, -0x10)
     b.bl('df_check')
     b.cmp_wi(0, 1)
@@ -2773,7 +2783,7 @@ def daily_folder(img, ids, cs, code_at, rec_at):
     return dict(code=dict(at=hex(va(code_at)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
                 data=hex(va(data_at)), rows=hex(va(rows_at)), table=hex(va(table_at)), pointers=hex(va(evptr_at)),
-                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(DF_MOUNT_SITE), hex(DF_MOUNT_B), hex(DF_MOUNT_C), hex(DF_CLOCK_SITE)], pending=hex(DF_PENDING),
+                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(DF_MOUNT_SITE), hex(DF_MOUNT_B), hex(DF_MOUNT_C), hex(DF_CLOCK_SITE)], pending=hex(DF_PENDING), done=hex(DF_DONE),
                 end=hex(va(at)))
 
 
