@@ -79,7 +79,13 @@ CF_STOCK_CALLS = {GRID_NEXT, GRID_RECT, 0x4127D850, 0x403AE0F8, 0x403B0048, 0x40
 # g0 / h6: one folder per day: capture file-creation wrapper entry -> df_file (h6; g0..h5 hooked the release
 # folder-check calls, which a normal shot does not reach); Storage folder page (state 0x1E) fourth row
 DF_OLD_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)
-DF_FILE_SITE, DF_FILE_STOCK = 0x40F82730, 0xD10103FF   # sub sp, sp, #0x40
+DF_FILE_SITE, DF_FILE_STOCK = 0x40F82730, 0xD10103FF   # h6 site, stock again in h7
+# h7: card mounted (storage task, after unlock: `b 0x408642D8`) -> df_mount; clock-set tail call -> df_clock
+DF_MOUNT_SITE, DF_MOUNT_STOCK, DF_MOUNT_BACK = 0x4086405C, 0x1400009F, 0x408642D8
+DF_MOUNT_B, DF_MOUNT_B_STOCK = 0x408641D4, 0xB94027E0           # ldr w0, [sp, #0x24]
+DF_MOUNT_C, DF_MOUNT_C_STOCK, DF_MOUNT_C_TAKEN = 0x4086AADC, 0x350000F5, 0x4086AAF8   # cbnz w21, 0x4086aaf8
+DF_CLOCK_SITE, DF_CLOCK_STOCK, F_CLOCK_SET = 0x40CC8610, 0x17FFFE8C, 0x40CC8040
+DF_PENDING = 0xA10002F20
 F_ROOM, F_CAN_NEW, F_NEW_FOLDER, F_DATETIME = 0x4086A0CC, 0x4086A048, 0x40869F64, 0x40CC7B64
 F_GET_BYTES, F_SET_BYTES = 0x41012D68, 0x4101320C
 F_STORAGE_REFRESH = 0x408643D4
@@ -141,7 +147,10 @@ def windows(version, tag, n, stock):
         **{f'grid picker table load {a:#x}': (a - BASE, 4) for a in PICK_LOADS},
         'state 0xB6 callbacks pointer': (pm.STATE_TABLE + pm.STATE_SIZE * 0xB6 + 0x28, 8),
         'state 0xB6 page record pointer': (pm.STATE_TABLE + pm.STATE_SIZE * 0xB6 + 0x50, 8),
-        'daily folder file-creation entry': (DF_FILE_SITE - BASE, 4),
+        'daily folder card-mount exit': (DF_MOUNT_SITE - BASE, 4),
+        'daily folder card-mount path B': (DF_MOUNT_B - BASE, 4),
+        'daily folder card-mount path C': (DF_MOUNT_C - BASE, 4),
+        'daily folder clock-set call': (DF_CLOCK_SITE - BASE, 4),
         'state 0x1E page record pointer': (DF_PAGE_PTR, 8),
         'Storage folder refresh callback': (DF_CALLBACK, 8),
         'Auto ISO dial code': (AI_AREA[0], AI_AREA[1] - AI_AREA[0]),
@@ -286,7 +295,8 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
                'i-menu handler: focus shift case', 'custom frame menu records', 'grid routine: grid value test'} | \
               {f'grid picker table load {a:#x}' for a in PICK_LOADS} | \
               {f'interval timer edit {a:#x}' for a in IV_WORDS} | {f'interval timer hook {a:#x}' for a in IV_HOOKS} | \
-              {'daily folder file-creation entry'} | \
+              {'daily folder card-mount exit', 'daily folder card-mount path B', 'daily folder card-mount path C',
+               'daily folder clock-set call'} | \
               {'Auto ISO dial code', 'ISO dial routine entry', 'shutter display index clamp', 'shutter display colour',
                'ISO display key clamp'} | set(pc)
     for r in report:
@@ -650,11 +660,17 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
         stock_call = 0x94000000 | (((F_ROOM - site) >> 2) & 0x3FFFFFF)
         require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock_call and
                 struct.unpack_from('<I', eg1, site - BASE)[0] == stock_call, f'release folder check {site:#x} must be stock')
-    require(struct.unpack_from('<I', eg0, DF_FILE_SITE - BASE)[0] == DF_FILE_STOCK, 'stock file-creation wrapper entry')
-    w = struct.unpack_from('<I', eg1, DF_FILE_SITE - BASE)[0]
-    require(w >> 26 == 0b000101, 'daily folder: file-creation wrapper entry is not a branch')
-    d = w & 0x3FFFFFF
-    df_lo = DF_FILE_SITE + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
+    require(struct.unpack_from('<I', eg0, DF_FILE_SITE - BASE)[0] == DF_FILE_STOCK and
+            struct.unpack_from('<I', eg1, DF_FILE_SITE - BASE)[0] == DF_FILE_STOCK, 'file-creation wrapper entry must be stock (h7)')
+    df_entries = {}
+    for site, stock in ((DF_MOUNT_SITE, DF_MOUNT_STOCK), (DF_MOUNT_B, DF_MOUNT_B_STOCK), (DF_MOUNT_C, DF_MOUNT_C_STOCK),
+                        (DF_CLOCK_SITE, DF_CLOCK_STOCK)):
+        require(struct.unpack_from('<I', eg0, site - BASE)[0] == stock, f'stock daily folder site {site:#x}')
+        w = struct.unpack_from('<I', eg1, site - BASE)[0]
+        require(w >> 26 == 0b000101, f'daily folder site {site:#x} is not a branch')
+        d = w & 0x3FFFFFF
+        df_entries[site] = site + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
+    df_lo = df_entries[DF_MOUNT_SITE]
     iv_hi = df_lo
     while iv_hi > iv_lo and not any(eg1[iv_hi - 4 - BASE:iv_hi - BASE]):
         iv_hi -= 4
@@ -948,9 +964,9 @@ def verify_daily_folder(eg0, eg1, df_lo):
     rows = disasm(eg1[df_lo - BASE:df_hi - BASE], df_lo)
     require(len(rows) == (df_hi - df_lo) // 4, 'daily folder code does not decode')
     by = {a: (m, o) for a, m, o in rows}
-    calls = {F_CAN_NEW, F_NEW_FOLDER, F_DATETIME, F_GET_BYTES, F_SET_BYTES, F_STORAGE_REFRESH, DF_REFRESH_STOCK, pm.F_CHILD,
-             pm.F_SET_TEXT, pm.F_SET_CONTENT, F_REDRAW}
-    exits = {DF_FILE_SITE + 4}
+    calls = {F_CAN_NEW, F_NEW_FOLDER, F_DATETIME, F_GET_BYTES, F_SET_BYTES, F_STORAGE_REFRESH, F_CLOCK_SET, DF_REFRESH_STOCK,
+             pm.F_CHILD, pm.F_SET_TEXT, pm.F_SET_CONTENT, F_REDRAW}
+    exits = {DF_MOUNT_BACK, DF_MOUNT_B + 4, DF_MOUNT_C + 4, DF_MOUNT_C_TAKEN}
     seen_calls, consts, cur, adrs = set(), set(), None, set()
     for a, m, o in rows:
         require(m not in ('br', 'blr', 'svc', 'msr', 'sys', 'eret', 'hvc', 'smc'), f'daily folder code: {m} at {a:#x}')
@@ -971,24 +987,46 @@ def verify_daily_folder(eg0, eg1, df_lo):
                 consts.add(cur)
                 cur = None
         if m.startswith('st') and 'sp' not in o:
-            require(re.fullmatch(r'w9, \[x8\]', o) and m == 'strb', f'daily folder code: store {m} {o} at {a:#x}')
+            require(re.fullmatch(r'(w9|wzr), \[x8\]', o) and m == 'strb', f'daily folder code: store {m} {o} at {a:#x}')
     require(seen_calls == calls, f'daily folder code: calls {sorted(hex(c) for c in seen_calls)}')
-    require(consts == {DF_RAM, DF_FILE}, f'daily folder code: addresses {[hex(c) for c in consts]}')
+    require(consts == {DF_RAM, DF_FILE, DF_PENDING}, f'daily folder code: addresses {[hex(c) for c in consts]}')
+    require(not any(eg1[0x8A2F20:0x8A2F24]), 'daily folder: pending flag not zero at boot')
     require(eg1[DF_FILE - BASE:DF_FILE - BASE + 23] == b'DcfRecordControlInfo.c\0', 'daily folder: source-name argument')
     at = 0x3ED462C + (0xA03D5C028 - 0xA03D5BFFC)
     require(eg0[at:at + 4] == b'\x01\0\0\0' and eg1[at:at + 4] == b'\x01\0\0\0', 'daily folder: switch padding default')
-    # df_file: x0..x7 and x29 / x30 saved, the check, restored, the replayed first instruction, back to the wrapper
-    want = [('stp', 'x29, x30, [sp, #-0x50]!'), ('stp', 'x0, x1, [sp, #0x10]'), ('stp', 'x2, x3, [sp, #0x20]'),
-            ('stp', 'x4, x5, [sp, #0x30]'), ('stp', 'x6, x7, [sp, #0x40]'), None,
-            ('ldp', 'x6, x7, [sp, #0x40]'), ('ldp', 'x4, x5, [sp, #0x30]'), ('ldp', 'x2, x3, [sp, #0x20]'),
-            ('ldp', 'x0, x1, [sp, #0x10]'), ('ldp', 'x29, x30, [sp], #0x50'), ('sub', 'sp, sp, #0x40'),
-            ('b', hex(DF_FILE_SITE + 4))]
-    got = [by[df_lo + 4 * k] for k in range(len(want))]
-    require(all(w is None or g == w for g, w in zip(got, want)) and got[5][0] == 'bl', 'daily folder: df_file entry / exit')
-    chk = int(got[5][1], 16)
+    # mount entries: the shared check, then each site's replayed instruction and way back
+    def at(k, base):
+        return by[base + 4 * k]
+    def target(site):
+        w = struct.unpack_from('<I', eg1, site - BASE)[0]
+        d = w & 0x3FFFFFF
+        return site + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
+    ea, eb, ec = target(DF_MOUNT_SITE), target(DF_MOUNT_B), target(DF_MOUNT_C)
+    require(ea == df_lo, 'daily folder: code starts with the card-mount entry')
+    mc = int(at(0, ea)[1], 16)
+    require(at(0, ea)[0] == 'bl' and at(1, ea) == ('b', hex(DF_MOUNT_BACK)), 'daily folder: mount entry A')
+    require(at(0, eb) == ('bl', hex(mc)) and at(1, eb) == ('ldr', 'w0, [sp, #0x24]') and at(2, eb) == ('b', hex(DF_MOUNT_B + 4)),
+            'daily folder: mount entry B (replayed ldr)')
+    c1 = at(1, ec)
+    require(at(0, ec) == ('bl', hex(mc)) and c1[0] == 'cbnz' and c1[1].startswith('w21, ') and at(2, ec) == ('b', hex(DF_MOUNT_C + 4))
+            and by[int(c1[1].split()[-1], 16)] == ('b', hex(DF_MOUNT_C_TAKEN)), 'daily folder: mount entry C (replayed cbnz w21)')
+    m0 = [at(k, mc) for k in range(11)]
+    require(m0[0] == ('stp', 'x29, x30, [sp, #-0x10]!') and m0[1][0] == 'bl' and m0[2] == ('cmp', 'w0, #0x1') and
+            m0[3][0] == 'b.ne' and m0[8] == ('mov', 'w9, #0x1') and m0[9] == ('strb', 'w9, [x8]') and
+            m0[10] == ('ldp', 'x29, x30, [sp], #0x10'), 'daily folder: mount check (pending flag)')
+    chk = int(m0[1][1], 16)
     require(by[chk] == ('stp', 'x19, x30, [sp, #-0x40]!'), 'daily folder: df_check entry')
-    tails = [a for a, m, o in rows if m == 'b' and int(o.split()[-1], 16) in exits]
-    require(len(tails) == 1, 'daily folder: one way back to the wrapper')
+    # df_clock: stock clock-set handler first, x0 kept, pending flag cleared before the check
+    w = struct.unpack_from('<I', eg1, DF_CLOCK_SITE - BASE)[0]
+    d = w & 0x3FFFFFF
+    c0 = DF_CLOCK_SITE + ((d - (1 << 26) if d & (1 << 25) else d) << 2)
+    cl = [at(k, c0) for k in range(14)]
+    require(cl[0] == ('stp', 'x29, x30, [sp, #-0x20]!') and cl[1] == ('bl', hex(F_CLOCK_SET)) and cl[2] == ('str', 'x0, [sp, #0x10]')
+            and cl[7] == ('ldrb', 'w9, [x8]') and cl[8][0] == 'cbz' and cl[9] == ('strb', 'wzr, [x8]') and cl[10] == ('bl', hex(chk))
+            and cl[11] == ('ldr', 'x0, [sp, #0x10]') and cl[12] == ('ldp', 'x29, x30, [sp], #0x20') and cl[13] == ('ret', ''),
+            'daily folder: df_clock shape')
+    tails = sorted(int(o.split()[-1], 16) for a, m, o in rows if m == 'b' and int(o.split()[-1], 16) in exits)
+    require(tails == sorted(exits), 'daily folder: one way back per card-mount site')
     ids = [int(by[a + 4][1].split('#')[1].split(',')[0], 16) << 16 | int(o.split('#')[1], 16)
            for a, m, o in rows if m == 'mov' and o.startswith('w0, #') and a + 4 in by and by[a + 4][0] == 'movk']
     require(ids and set(ids) == {DF_NAME_ID}, 'daily folder: item ids')

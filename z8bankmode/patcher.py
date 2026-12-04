@@ -2506,8 +2506,21 @@ DF_COUNT, DF_ROW_ITEMS = 3, (0x2AC7, 0x298E, 0x2990)
 DF_TABLE_LEN = 16                             # entries of the "Select folder from list" table (last: event 0x3BB)
 DF_OK_EVENTS, DF_LIST_STATE, DF_STAY = [0x286, 0x28B, 0x29F, 0x2AE], 0x22, 0x68C
 DF_TEXT_SLOT = 2                              # the stock refresh uses text slots 0 and 1 on this page
-DF_OLD_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)   # g0..h5 hooks (bl 0x4086A0CC): stock again in h6
-DF_FILE_SITE, DF_FILE_STOCK = 0x40F82730, 0xD10103FF   # capture file-creation wrapper entry: sub sp, sp, #0x40
+DF_OLD_SITES = (0x40F97064, 0x40F9726C, 0x40FB3D30)   # g0..h5 hooks (bl 0x4086A0CC): stock again since h6
+DF_FILE_SITE, DF_FILE_STOCK = 0x40F82730, 0xD10103FF   # h6 hook (file-creation wrapper entry): stock again in h7
+# h7: the check runs when the card has been mounted and, if the clock was not set yet at that moment, when the clock
+# is set.  The storage code mounts / scans a card (0x40865B18) on three paths, each under the storage lock
+# 0xA048229F0; the first instruction after each unlock branches to a small entry that runs the check and replays it:
+#   A 0x4086405C `b 0x408642D8` (storage loop 0x40863F28, one card case)
+#   B 0x408641D4 `ldr w0, [sp, #0x24]` (storage loop, another card case; runs at power-on in the emulator)
+#   C 0x4086AADC `cbnz w21, 0x4086AAF8` (0x4086A8F4, called from the loop; runs at power-on in the emulator)
+# Clock-set message (type 3) 0x40CC85F0 tail-calls 0x40CC8040 at 0x40CC8610 -> df_clock (stock call, then the pending
+# check).  Pending flag: zero-gap RAM (0 at boot).
+DF_MOUNT_SITE, DF_MOUNT_STOCK, DF_MOUNT_BACK = 0x4086405C, 0x1400009F, 0x408642D8
+DF_MOUNT_B, DF_MOUNT_B_STOCK = 0x408641D4, 0xB94027E0
+DF_MOUNT_C, DF_MOUNT_C_STOCK, DF_MOUNT_C_TAKEN = 0x4086AADC, 0x350000F5, 0x4086AAF8
+DF_CLOCK_SITE, DF_CLOCK_STOCK, F_CLOCK_SET = 0x40CC8610, 0x17FFFE8C, 0x40CC8040
+DF_PENDING = 0xA10002F20
 F_ROOM, F_CAN_NEW, F_NEW_FOLDER = 0x4086A0CC, 0x4086A048, 0x40869F64
 F_STORAGE_REFRESH, DF_REFRESH_NAME = 0x408643D4, 0x10   # locked storage-settings refresh; flag 0x10: folder name cache
 F_DATETIME = 0x40CC7B64                        # (NULL, out) -> 1 clock set; out: u16 year, u8 month 1..12, u8 day 1..31, ...
@@ -2522,34 +2535,60 @@ def df_code(cs, at, data_at):
     b = Block(at)
     b.labels['months'] = data_at
     b.labels['texts'] = data_at + 48
-    # df_file: entry of the capture file-creation wrapper 0x40F82730 (x0..x7 kept): today's folder first, then the stock
-    # wrapper with its first instruction replayed
-    b.label('df_file')
-    b.stp_pre(29, 30, -0x50)
-    b.stp(0, 1, 0x10)
-    b.stp(2, 3, 0x20)
-    b.stp(4, 5, 0x30)
-    b.stp(6, 7, 0x40)
+    # card mounted (storage task, storage lock released): the check, then each site's replayed instruction
+    b.label('df_mount')                       # A: `b 0x408642D8`
+    b.bl('df_mount_check')
+    b.b(DF_MOUNT_BACK)
+    b.label('df_mount_b')                     # B: `ldr w0, [sp, #0x24]` (sp unchanged here)
+    b.bl('df_mount_check')
+    _r(b, DF_MOUNT_B_STOCK, 'ldr w0, [sp, #0x24]')
+    b.b(DF_MOUNT_B + 4)
+    b.label('df_mount_c')                     # C: `cbnz w21, 0x4086AAF8`
+    b.bl('df_mount_check')
+    b.cbnz_w(21, 'dm_c_taken')
+    b.b(DF_MOUNT_C + 4)
+    b.label('dm_c_taken')
+    b.b(DF_MOUNT_C_TAKEN)
+    b.label('df_mount_check')                 # the check; clock not set -> pending
+    b.stp_pre(29, 30, -0x10)
     b.bl('df_check')
-    b.ldp(6, 7, 0x40)
-    b.ldp(4, 5, 0x30)
-    b.ldp(2, 3, 0x20)
-    b.ldp(0, 1, 0x10)
-    b.ldp_post(29, 30, 0x50)
-    _r(b, DF_FILE_STOCK, 'sub sp, sp, #0x40')
-    b.b(DF_FILE_SITE + 4)
+    b.cmp_wi(0, 1)
+    b.b_cond('ne', 'dm_done')
+    b.mov_x64(8, DF_PENDING)
+    b.mov_w(9, 1)
+    b.strb_w(9, 8)
+    b.label('dm_done')
+    b.ldp_post(29, 30, 0x10)
+    b.ret()
+    # df_clock: clock-set message: the stock handler, then the check if one is pending (x0 = stock result kept)
+    b.label('df_clock')
+    b.stp_pre(29, 30, -0x20)
+    b.bl(F_CLOCK_SET)
+    b.str_x(0, 31, 0x10)
+    b.mov_x64(8, DF_PENDING)
+    b.ldrb_w(9, 8)
+    b.cbz_w(9, 'dc_out')
+    b.strb_w(31, 8)
+    b.bl('df_check')
+    b.label('dc_out')
+    b.ldr_x(0, 31, 0x10)
+    b.ldp_post(29, 30, 0x20)
+    b.ret()
     # df_check: switch on, clock set, today's MMMDD differs from the folder name -> name MMMDD + stock new-folder step
-    b.label('df_check')
+    b.label('df_check')                       # -> w0 = 1: switch on but clock not set (try again later), else 0
     b.stp_pre(19, 30, -0x40)
     b.stp(20, 21, 0x10)
+    b.mov_w(19, 0)
     b.mov_x64(8, DF_RAM)
     b.ldrb_w(8, 8)
     b.tbz_w(8, 0, 'dp_done')
     b.stp(31, 31, 0x20)                       # date record (10 bytes) at sp+0x20
+    b.mov_w(19, 1)
     b.mov_w(0, 0)
     b.add_xi(1, 31, 0x20)
     b.bl(F_DATETIME)
     b.tbz_w(0, 0, 'dp_done')                  # clock not set
+    b.mov_w(19, 0)
     b.ldrb_w(9, 31, 0x22)                     # month 1..12
     b.subs_wi(9, 9, 1)
     b.cmp_wi(9, 11)
@@ -2601,6 +2640,7 @@ def df_code(cs, at, data_at):
     b.mov_w(0, 0)
     b.bl(F_NEW_FOLDER)                        # next folder number (file numbering continues, as the stock folder-full step)
     b.label('dp_done')
+    b.mov_wr(0, 19)
     b.ldp(20, 21, 0x10)
     b.ldp_post(19, 30, 0x40)
     b.ret()
@@ -2694,7 +2734,7 @@ def daily_folder(img, ids, cs, code_at, rec_at):
     page_at = at; at += 0x50
     if at > CF_LIMIT:
         raise ValueError('text gap area too small for the daily folder records')
-    img.put(code_at, code_bytes, 'code (GUI area): daily folder (release-time check, row toggle / refresh)',
+    img.put(code_at, code_bytes, 'code (GUI area): daily folder (card-mount / clock-set check, row toggle / refresh)',
             expect_zero=True)
     img.put(data_at, data, 'daily folder: month names, ON / OFF texts', expect_zero=True)
     img.put(rows_at, b''.join(struct.pack('<11I', *r) for r in rows + [new_row]),
@@ -2718,12 +2758,22 @@ def daily_folder(img, ids, cs, code_at, rec_at):
     for site in DF_OLD_SITES:
         require(img.u32(site - BASE) == 0x94000000 | (((F_ROOM - site) // 4) & 0x3FFFFFF), f'stock folder check call {site:#x}')
     require(img.u32(DF_FILE_SITE - BASE) == DF_FILE_STOCK, 'stock capture file-creation wrapper entry differs')
-    img.put(DF_FILE_SITE - BASE, struct.pack('<I', _b_word(DF_FILE_SITE, code.labels['df_file'])),
-            'capture file-creation wrapper entry -> df_file (today\'s folder first)', expect=struct.pack('<I', DF_FILE_STOCK))
+    require(img.u32(DF_MOUNT_SITE - BASE) == DF_MOUNT_STOCK == _b_word(DF_MOUNT_SITE, DF_MOUNT_BACK), 'stock card-mount exit differs')
+    require(img.u32(DF_CLOCK_SITE - BASE) == DF_CLOCK_STOCK == _b_word(DF_CLOCK_SITE, F_CLOCK_SET), 'stock clock-set tail call differs')
+    require(not any(img.old[DF_PENDING - 0xA10002F00 + 0x8A2F00:][:4]), 'pending flag byte not in the zero gap')
+    require(img.u32(DF_MOUNT_B - BASE) == DF_MOUNT_B_STOCK, 'stock card-mount path B differs')
+    require(img.u32(DF_MOUNT_C - BASE) == DF_MOUNT_C_STOCK and
+            DF_MOUNT_C + (((DF_MOUNT_C_STOCK >> 5) & 0x7FFFF) << 2) == DF_MOUNT_C_TAKEN, 'stock card-mount path C differs')
+    for site, stock, label in ((DF_MOUNT_SITE, DF_MOUNT_STOCK, 'df_mount'), (DF_MOUNT_B, DF_MOUNT_B_STOCK, 'df_mount_b'),
+                               (DF_MOUNT_C, DF_MOUNT_C_STOCK, 'df_mount_c')):
+        img.put(site - BASE, struct.pack('<I', _b_word(site, code.labels[label])),
+                f'storage task, card mounted ({site:#x}) -> {label} (today\'s folder)', expect=struct.pack('<I', stock))
+    img.put(DF_CLOCK_SITE - BASE, struct.pack('<I', _b_word(DF_CLOCK_SITE, code.labels['df_clock'])),
+            'clock-set message -> df_clock (pending check after the stock handler)', expect=struct.pack('<I', DF_CLOCK_STOCK))
     return dict(code=dict(at=hex(va(code_at)), bytes=len(code_bytes), labels={k: hex(v) for k, v in code.labels.items()},
                           listing=[dict(va=hex(x), word=w, text=t) for x, w, t in listing]),
                 data=hex(va(data_at)), rows=hex(va(rows_at)), table=hex(va(table_at)), pointers=hex(va(evptr_at)),
-                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(DF_FILE_SITE)],
+                page=hex(va(page_at)), switch=dict(ram=hex(DF_RAM), bit=0), item=hex(DF_ITEM), sites=[hex(DF_MOUNT_SITE), hex(DF_MOUNT_B), hex(DF_MOUNT_C), hex(DF_CLOCK_SITE)], pending=hex(DF_PENDING),
                 end=hex(va(at)))
 
 

@@ -1,10 +1,12 @@
-/* Instruction-level test of the g0 daily folder code ("Name folders by date").
+/* Instruction-level test of the daily folder code ("Name folders by date"), h7: the check runs when the card is
+ * mounted and, when the clock was not set yet at that moment, after the clock-set message.
  *
  * run.py loads the patch's GUI-area code and its records (month names, ON / OFF texts) from the built EG image at
- * their real addresses and passes DF_PRE = the target of the release folder-check call at 0x40F97064, DF_TOGGLE = the
- * action of the new Storage folder row and DF_REFRESH = the page's refresh callback 4.  The stock routines they call
- * are stubs at their real addresses (link.ld).  Run against the stock image (--stock) DF_PRE is the stock check itself
- * and the new-behaviour checks must fail.
+ * their real addresses and passes DF_PRE = the target of the branch at the storage task's card-mount exit 0x4086405C,
+ * DF_CLOCK = the target of the branch at the clock-set tail call 0x40CC8610, DF_TOGGLE = the action of the new Storage
+ * folder row and DF_REFRESH = the page's refresh callback 4.  The stock routines they call, the storage loop's
+ * continuation 0x408642D8 and the stock clock-set handler 0x40CC8040 are stubs at their real addresses (link.ld).
+ * The pending flag is guest RAM 0xA10002F20.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -12,6 +14,7 @@ typedef unsigned int u32;
 typedef unsigned long u64;
 #define UART (*(volatile u32 *)0x09000000UL)
 #define SWITCH (*(volatile u8 *)0xA03D5C029UL)
+#define PENDING (*(volatile u8 *)0xA10002F20UL)
 
 static void putc_(char c) { UART = (u32)c; }
 static void puts_(const char *s) { while (*s) putc_(*s++); }
@@ -36,7 +39,7 @@ static u16 year; static u8 month, day;
 static u8 cur_name[6], set_name[6];
 static u32 set_id, set_size, set_flag, set_calls, set_seq, get_id, get_size, new_calls, new_arg, new_seq;
 static u32 sref_calls, sref_arg, sref_seq;
-static u32 room_calls, room_seq, room_ret; static u64 room_args[4]; static u64 room_sp;
+static u32 room_calls, room_seq;
 static u32 refresh_calls, child_item, child_kind, text_slot, text_style, content_slot, content_calls; static void *refresh_ctx, *child_ctx, *content_obj;
 static char text[16]; static void *child_ret; static void *redraw_arg; static u32 redraw_calls, redraw_after_text;
 __attribute__((noinline, used)) u32 c_dt(void *base, u8 *out) {
@@ -58,11 +61,12 @@ __attribute__((noinline, used)) int c_set(u32 id, const u8 *buf, u32 size, u32 f
 __attribute__((noinline, used)) u32 c_can(void) { return can_new; }
 __attribute__((noinline, used)) void c_sref(u32 flags) { sref_calls++; sref_arg = flags; sref_seq = ++seq; }
 __attribute__((noinline, used)) u32 c_new(u32 arg) { new_calls++; new_arg = arg; new_seq = ++seq; return 0x4320080; }
-/* stock wrapper continuation (0x40F82734): reached after the replayed `sub sp, sp, #0x40`; records x0..x3 and sp */
-__attribute__((noinline, used)) u32 c_room(u64 a0, u64 a1, u64 a2, u64 a3, u64 sp) {
-    room_args[0] = a0; room_args[1] = a1; room_args[2] = a2; room_args[3] = a3; room_sp = sp;
-    room_calls++; room_seq = ++seq; return room_ret;
-}
+/* storage loop continuation (0x408642D8): df_mount ends with a plain branch there; return to the harness */
+u64 back_to; static u32 clock_calls, clock_seq; static u64 clock_arg;
+__attribute__((noinline, used)) void c_room(void) { room_calls++; room_seq = ++seq; }
+u32 cont_hit; u64 cont_w0;     /* 1 = A (0x408642D8), 2 = B (0x408641D8, w0 = replayed load), 3 = C fall-through, 4 = C taken */
+__attribute__((noinline, used)) void c_cont(u32 which, u64 w0) { cont_hit = which; cont_w0 = w0; room_calls++; room_seq = ++seq; }
+__attribute__((noinline, used)) u64 c_clock(u64 arg) { clock_calls++; clock_arg = arg; clock_seq = ++seq; return 0xC10C; }
 __attribute__((noinline, used)) u64 c_refresh(void *ctx) { refresh_calls++; refresh_ctx = ctx; return 0x5151; }
 __attribute__((noinline, used)) void *c_child(void *ctx, u32 item, u32 kind) { child_ctx = ctx; child_item = item; child_kind = kind; return child_ret; }
 __attribute__((noinline, used)) void c_text(const char *t, u32 slot, u32 style) {
@@ -76,7 +80,13 @@ __asm__(".section .s_dt,\"ax\"\n    b c_dt\n"
         ".section .s_can,\"ax\"\n    b c_can\n"
         ".section .s_sref,\"ax\"\n    b c_sref\n"
         ".section .s_new,\"ax\"\n    b c_new\n"
-        ".section .s_room,\"ax\"\n    mov x4, sp\n    add sp, sp, #0x40\n    b c_room\n"
+        ".section .s_room,\"ax\"\n    bl c_room\n    adrp x9, back_to\n    ldr x30, [x9, :lo12:back_to]\n    ret\n"
+        ".section .s_clock,\"ax\"\n    b c_clock\n"
+        ".section .s_cb,\"ax\"\n    mov x1, x0\n    mov w0, #2\n    b cont_ret\n"
+        ".section .s_cc0,\"ax\"\n    mov w0, #3\n    b cont_ret\n"
+        ".section .s_cc1,\"ax\"\n    mov w0, #4\n    b cont_ret\n"
+        ".text\ncont_ret:\n    bl c_cont\n    adrp x9, back_to\n    ldr x30, [x9, :lo12:back_to]\n    ldr x9, [x9, :lo12:back_to]\n"
+        "    adrp x10, saved_sp\n    ldr x10, [x10, :lo12:saved_sp]\n    mov sp, x10\n    ret\n"
         ".section .s_refresh,\"ax\"\n    b c_refresh\n"
         ".section .s_child,\"ax\"\n    b c_child\n"
         ".section .s_text,\"ax\"\n    b c_text\n"
@@ -84,49 +94,84 @@ __asm__(".section .s_dt,\"ax\"\n    b c_dt\n"
         ".section .s_redraw,\"ax\"\n    b c_redraw\n"
         ".text\n");
 
-typedef u32 (*pre_fn)(u64 a0, u64 a1, u64 a2, u64 a3);
+/* mount_call: enter df_mount by a branch (as the storage loop does), come back through the loop continuation stub */
+/* mount_call2(entry, w21, w0 slot): a frame whose [sp + 0x24] holds the value path B's replayed load reads, w21 for C */
+extern void mount_call(u64 entry);
+extern void mount_call2(u64 entry, u64 w21, u32 slot);
+u64 saved_sp;
+__asm__(".text\n.global mount_call\nmount_call:\n    stp x19, x30, [sp, #-16]!\n    adrp x9, back_to\n    adr x10, 1f\n"
+        "    str x10, [x9, :lo12:back_to]\n    br x0\n1:  ldp x19, x30, [sp], #16\n    ret\n"
+        ".global mount_call2\nmount_call2:\n    stp x21, x30, [sp, #-16]!\n    sub sp, sp, #0x40\n    str w2, [sp, #0x24]\n"
+        "    mov x21, x1\n    adrp x9, back_to\n    adr x10, 2f\n    str x10, [x9, :lo12:back_to]\n"
+        "    adrp x9, saved_sp\n    mov x10, sp\n    str x10, [x9, :lo12:saved_sp]\n    br x0\n"
+        "2:  add sp, sp, #0x40\n    ldp x21, x30, [sp], #16\n    ret\n");
+typedef u64 (*clock_fn)(u64 arg);
+#define CLOCK ((clock_fn)DF_CLOCK)
 typedef u64 (*cb_fn)(void *ctx);
-#define PRE ((pre_fn)DF_PRE)
 #define TOGGLE ((cb_fn)DF_TOGGLE)
 #define REFRESH ((cb_fn)DF_REFRESH)
 
-static u32 flags_word;
-/* one release check: returns 1 when the stock check got the caller's arguments and its result came back */
+/* one card mount: returns 1 when the storage loop continued */
 static int release(u8 sw, int set, u16 y, u8 mo, u8 d, const char *name, int can) {
-    SWITCH = sw; clock_set = set; year = y; month = mo; day = d; can_new = can; get_fail = 0;
+    SWITCH = sw; clock_set = set; year = y; month = mo; day = d; can_new = can; get_fail = 0; PENDING = 0;
     for (int i = 0; i < 6; i++) { cur_name[i] = (u8)name[i]; set_name[i] = 0xEE; }
-    set_calls = new_calls = room_calls = sref_calls = 0; seq = 0; new_arg = 0xEEEE; set_id = set_size = set_flag = 0; sref_arg = 0;
-    room_ret = 0x13579BDF;
-    u64 sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
-    u32 r = PRE(0x1234, (u64)&flags_word, 0xA5A5A5A5A5UL, 0x77);
-    return r == 0x13579BDF && room_calls == 1 && room_args[0] == 0x1234 && room_args[1] == (u64)&flags_word &&
-           room_args[2] == 0xA5A5A5A5A5UL && room_args[3] == 0x77 && room_sp == sp - 0x40;
+    set_calls = new_calls = room_calls = sref_calls = clock_calls = 0; seq = 0; new_arg = 0xEEEE; set_id = set_size = set_flag = 0; sref_arg = 0;
+    mount_call(DF_PRE);
+    return room_calls == 1 && clock_calls == 0;
 }
 static int changed_to(const char *want) {
     return set_calls == 1 && set_id == 0x2000600 && set_size == 6 && set_flag == 1 && eq(set_name, want, 6) &&
            new_calls == 1 && new_arg == 0 && sref_calls == 1 && sref_arg == 0x10 && set_seq < sref_seq && sref_seq < new_seq &&
-           new_seq < room_seq && get_id == 0x2000600 && get_size == 6;
+           (room_seq == 0 || new_seq < room_seq) && get_id == 0x2000600 && get_size == 6;
 }
 static int unchanged(void) { return set_calls == 0 && new_calls == 0 && sref_calls == 0; }
 
 int main_(void) {
     static const char *months[12] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
     /* switch off: the stock check only */
-    check(release(0, 1, 2026, 11, 28, "NCZ_8", 1) && unchanged(), "switch off: stock wrapper only, arguments, stack and result kept");
+    check(release(0, 1, 2026, 11, 28, "NCZ_8", 1) && unchanged() && PENDING == 0, "switch off: back to the storage loop only");
     check(release(2, 1, 2026, 11, 28, "NCZ_8", 1) && unchanged(), "switch byte 2 (bit 0 clear): off");
     /* on */
-    check(release(1, 1, 2026, 11, 28, "NCZ_8", 1) && changed_to("NOV28\0"), "first file of the day: name NOV28, storage name cache refreshed, next folder, then the stock wrapper");
+    check(release(1, 1, 2026, 11, 28, "NCZ_8", 1) && changed_to("NOV28\0"), "card mounted, new day: name NOV28, storage name cache refreshed, next folder, then the storage loop");
     check(release(1, 1, 2026, 11, 28, "NOV28", 1) && unchanged(), "same day: nothing changes");
     check(release(1, 1, 2026, 11, 29, "NOV28", 1) && changed_to("NOV29\0"), "next day: NOV29");
     check(release(1, 1, 2026, 11, 28, "NOV2X", 1) && changed_to("NOV28\0"), "fifth character differs: change");
     check(release(1, 1, 2026, 11, 28, "XOV28", 1) && changed_to("NOV28\0"), "first character differs: change");
     check(release(1, 1, 2027, 11, 28, "NOV28", 1) && unchanged(), "same day of another year: name already NOV28 (no year in five characters)");
     check(release(3, 1, 2026, 1, 1, "DEC31", 1) && changed_to("JAN01\0"), "switch byte 3 (bit 0 set): on; JAN01");
-    check(release(1, 0, 2026, 11, 28, "NCZ_8", 1) && unchanged(), "clock not set: nothing changes");
+    check(release(1, 0, 2026, 11, 28, "NCZ_8", 1) && unchanged() && PENDING == 1, "clock not set: nothing changes, pending");
     check(release(1, 1, 2026, 11, 28, "NCZ_8", 0) && unchanged(), "no next folder number (999): nothing changes");
     SWITCH = 1; clock_set = 1; month = 11; day = 28; can_new = 1; get_fail = 1; set_calls = new_calls = room_calls = 0;
-    PRE(5, (u64)&flags_word, 0, 0);
-    check(set_calls == 0 && new_calls == 0 && room_calls == 1 && room_args[0] == 5, "folder name unreadable: nothing changes");
+    PENDING = 0; mount_call(DF_PRE);
+    check(set_calls == 0 && new_calls == 0 && room_calls == 1 && PENDING == 0, "folder name unreadable: nothing changes");
+    /* clock not set at the card mount: pending, then the clock-set message runs the check after the stock handler */
+    check(release(1, 0, 2026, 12, 4, "NCZ_8", 1) && unchanged() && PENDING == 1, "card mounted before the clock: nothing yet, check pending");
+    clock_set = 1; seq = 0; room_seq = 0;
+    u64 cr = CLOCK(0xABCD);
+    check(clock_calls == 1 && clock_arg == 0xABCD && cr == 0xC10C && PENDING == 0 && changed_to("DEC04\0") && clock_seq < set_seq,
+          "clock set: stock handler first (argument, result kept), then the pending check: DEC04");
+    set_calls = new_calls = sref_calls = clock_calls = 0; get_id = 0;
+    cr = CLOCK(0x1111);
+    check(clock_calls == 1 && cr == 0xC10C && unchanged() && get_id == 0, "clock set again, nothing pending: stock handler only");
+    PENDING = 1; SWITCH = 0; get_id = 0;
+    cr = CLOCK(0x2222);
+    check(PENDING == 0 && unchanged() && get_id == 0 && cr == 0xC10C, "pending but switched off meanwhile: flag cleared, nothing changes");
+    check(release(0, 0, 2026, 12, 4, "NCZ_8", 1) && PENDING == 0, "switch off and no clock at the mount: nothing pending");
+    /* the other two card-mount paths: same check, their own replayed instruction */
+    release(0, 1, 2026, 12, 4, "NCZ_8", 1);
+    SWITCH = 1; seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0;
+    mount_call2(DF_MOUNT_B, 0, 0x5A5A1234);
+    check(cont_hit == 2 && (u32)cont_w0 == 0x5A5A1234 && changed_to("DEC04\0"), "path B: check, then the replayed ldr w0, [sp, #0x24]");
+    for (int i = 0; i < 6; i++) cur_name[i] = (u8)"NCZ_8"[i];
+    seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0;
+    mount_call2(DF_MOUNT_C, 0, 0);
+    check(cont_hit == 3 && changed_to("DEC04\0"), "path C, w21 = 0: check, then falls through (0x4086AAE0)");
+    seq = 0; room_seq = 0; set_calls = new_calls = sref_calls = 0; cont_hit = 0;
+    mount_call2(DF_MOUNT_C, 7, 0);
+    check(cont_hit == 4, "path C, w21 != 0: branch taken (0x4086AAF8)");
+    SWITCH = 0; cont_hit = 0; set_calls = 0;
+    mount_call2(DF_MOUNT_B, 0, 0x77);
+    check(cont_hit == 2 && (u32)cont_w0 == 0x77 && set_calls == 0, "path B, switch off: replayed instruction only");
     int all = 1;
     for (int m = 1; m <= 12; m++) {
         static const u8 days[] = {1, 9, 10, 19, 20, 29, 30, 31};
