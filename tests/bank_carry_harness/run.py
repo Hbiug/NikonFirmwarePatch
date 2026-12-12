@@ -1,5 +1,4 @@
-"""Instruction-level test of the bank carry (h9 / i2: the custom frame follows the Custom Settings bank; j0: with
-"Name folders by date" on, bank loads keep the live folder name / number), under QEMU.
+"""Instruction-level test of the bank carry (h9 / i2: the custom frame follows the Custom Settings bank), under QEMU.
 
   python3 tests/bank_carry_harness/run.py BUILT_Z_8_0420.bin [--stock] [--qemu PATH]
 
@@ -42,9 +41,7 @@ def main():
             f = d / f'{lo:x}.bin'
             f.write_bytes(eg[lo - BASE:hi - BASE])
             loaders += ['-device', f'loader,file={f},addr={lo:#x},force-raw=on']
-        # 44 GB sparse RAM so the daily folder switch byte 0xA03D5C029 (j0 sync prefix) is addressable
-        cmd = [a.qemu, '-M', 'virt,memory-backend=r0', '-cpu', 'max', '-m', '44G',
-               '-object', 'memory-backend-ram,id=r0,size=44G,reserve=off', '-display', 'none', '-serial', 'stdio',
+        cmd = [a.qemu, '-M', 'virt', '-cpu', 'max', '-m', '4G', '-display', 'none', '-serial', 'stdio',
                '-monitor', 'none', '-semihosting', '-kernel', str(d / 'h.elf'), *loaders]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)

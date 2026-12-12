@@ -20,12 +20,11 @@ static void halt(int code) {
 static int checks, failures;
 static void check(int ok, const char *name) { checks++; if (!ok) failures++; puts_(ok ? "PASS " : "FAIL "); puts_(name); putc_('\n'); }
 
-static u8 m1ac6[5][4], m120b[5][4], moth[5][4], mname[5][4], mnum[5][4];
-#define SWITCH (*(volatile u8 *)0xA03D5C029UL)   /* daily folder switch, bit 0 (j0) */
+static u8 m1ac6[5][4], m120b[5][4], moth[5][4];
 static u32 icopy_calls, icopy_src, icopy_dst, icopy_id, icopy_ret = 1, slot_fail = 99, slot_calls; static u32 *icopy_chg;
 static u8 *slot_of(u32 slot, u32 id) {
     u32 k = id & 0xFFFFFF;
-    return k == 0x1AC6 ? m1ac6[slot] : k == 0x120B ? m120b[slot] : k == 0x600 ? mname[slot] : k == 0x601 ? mnum[slot] : moth[slot];
+    return k == 0x1AC6 ? m1ac6[slot] : k == 0x120B ? m120b[slot] : moth[slot];
 }
 __attribute__((noinline, used)) u32 c_icopy(u32 src, u32 dst, u32 id, u32 *chg) {
     icopy_calls++; icopy_src = src; icopy_dst = dst; icopy_id = id; icopy_chg = chg;
@@ -35,7 +34,7 @@ __attribute__((noinline, used)) u32 c_icopy(u32 src, u32 dst, u32 id, u32 *chg) 
 }
 __attribute__((noinline, used)) u32 c_slot(u32 slot, u32 id, u8 **out) {
     slot_calls++;
-    if (slot == slot_fail || slot > 4) return 0;  /* slot 5 (extended stash) not modelled */
+    if (slot == slot_fail || slot > 4) return 0;
     *out = slot_of(slot, id);
     return 1;
 }
@@ -92,38 +91,6 @@ int main_(void) {
           "A -> B: A keeps frame 4/5/3, live now B's (default)");
     COPY(0, 2, 0x4001AC6, &chg); COPY(1, 0, 0x4001AC6, &chg);
     check(m1ac6[0][1] == 4 && m1ac6[0][2] == 5 && m1ac6[0][3] == 3, "B -> A: A's frame back in live");
-    /* j0: daily folder on -> bank-to-live copies of the folder name 0x2000600 / number 0x601 are skipped */
-    fill(mname, 0x20); fill(mnum, 0x60); SWITCH = 0; icopy_calls = 0;
-    r = COPY(2, 0, 0x2000600, &chg);
-    check(r == 1 && icopy_calls == 1 && mname[0][0] == 0x20 + 32, "switch off: folder name bank B -> live copied (stock)");
-    r = COPY(2, 0, 0x601, &chg);
-    check(r == 1 && icopy_calls == 2 && mnum[0][0] == 0x60 + 32, "switch off: folder number bank B -> live copied (stock)");
-    fill(mname, 0x20); fill(mnum, 0x60); SWITCH = 1; icopy_calls = 0; chg = 0x99; slot_calls = 0;
-    r = COPY(3, 0, 0x2000600, &chg);
-    check(r == 1 && icopy_calls == 0 && chg == 0 && mname[0][0] == 0x20 && slot_calls == 0, "switch on: folder name C -> live skipped (copied, unchanged)");
-    chg = 0x99;
-    r = COPY(4, 0, 0x601, &chg);
-    check(r == 1 && icopy_calls == 0 && chg == 0 && mnum[0][0] == 0x60, "switch on: folder number D -> live skipped");
-    chg = 0x99;
-    r = COPY(5, 0, 0x601, &chg);
-    check(r == 1 && icopy_calls == 0 && chg == 0, "switch on: extended stash -> live skipped");
-    r = COPY(0, 1, 0x2000600, &chg);
-    check(r == 1 && icopy_calls == 1 && mname[1][0] == 0x20, "switch on: live -> bank A still stored (name)");
-    r = COPY(0, 2, 0x601, &chg);
-    check(r == 1 && icopy_calls == 2 && mnum[2][0] == 0x60, "switch on: live -> bank B still stored (number)");
-    r = COPY(1, 0, 0x2000602, &chg);
-    check(r == 1 && icopy_calls == 3, "switch on: another storage item (0x2000602) copied (stock)");
-    fill(m1ac6, 0x80);
-    r = COPY(3, 0, 0x4001AC6, &chg);
-    check(r == 1 && icopy_calls == 4 && m1ac6[0][1] == 0x80 + 49, "switch on: custom frame carry unaffected");
-    SWITCH = 2;
-    mname[1][0] = 0x31;
-    r = COPY(1, 0, 0x2000600, &chg);
-    check(r == 1 && icopy_calls == 5 && mname[0][0] == 0x31, "switch byte 2 (bit 0 clear): off");
-    SWITCH = 3; chg = 0x99;
-    r = COPY(1, 0, 0x601, &chg);
-    check(r == 1 && icopy_calls == 5 && chg == 0, "switch byte 3 (bit 0 set): on");
-    SWITCH = 0;
     /* callee-saved registers */
     {
         static u64 out[10];
