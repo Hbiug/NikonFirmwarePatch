@@ -136,6 +136,8 @@ Expected: `Z_8_0420.bin`, SHA-256 `25223ee464e36f4c62dea5f90ab1a3067b4184e6e0c9c
 
 ## One folder per day (removed in i2)
 
+**j0 (withdrawn, i3):** j0 brought the feature back with the check at the entry of the stock "create the next file" routine `0x40866260`, a global switch, and bank switches that kept the live folder name / number. On the camera the folder name changed but the first file after the change still went to the old folder (the shot's folder appears to be chosen before that routine), and after a bank switch no photo was saved at all (the skipped folder copies apparently left the storage code out of step). The user went back to i2; i3 is i2's code under a new tag. Do not reintroduce without tracing where a shot chooses its folder and what a bank switch updates in the storage code.
+
 g0 added Photo shooting menu › Storage folder › **Name folders by date**; i2 removes it entirely: no row, no string, no hook. Every site it used is stock again and the verifier checks that (release folder check calls `0x40F97064` / `0x40F9726C` / `0x40FB3D30`, capture file-creation wrapper `0x40F82730`, card-mount exits `0x4086405C` / `0x408641D4` / `0x4086AADC`, clock-set call `0x40CC8610`, storage settings notice `0x408703B4`, shooting-screen tick `0x40407718`, Storage folder page and callbacks).
 
 Why it was dropped (camera results with h9 and i1):
