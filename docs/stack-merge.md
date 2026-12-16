@@ -6,7 +6,8 @@ merges a **series of ordinary NEFs** into one new **NEF**, either by the **mean*
 (`MED`). This gives the look of a long exposure (smooth water, streaked clouds, less noise) without an ND filter.
 The median also removes things that appear in only a few frames (passers-by, a car, a bird).
 
-**Status:** host-tested only (exact mean and median on synthetic NEFs, see below). It has never run on a camera. If
+**Status:** host-tested (exact mean and median on synthetic NEFs) and run end to end in the z8-qemu emulator (see
+Tests). It has never run on a camera. If
 you flash it, you do it at your own risk (see [LICENSE](../LICENSE) and [NOTICE](../NOTICE.md)).
 
 ## Shooting a series
@@ -82,6 +83,17 @@ differs. Expected with Ubuntu clang 18.1.3: see the README.
   not taken as inputs by the next scan and are marked *merged* per kind. A corner clipped in one frame only stays in
   the mean and disappears in the median.
 - Pixel-shift merging itself is not run on the host (its AF kernel is AArch64 code).
+
+Emulator (z8-qemu, original EX + k0 MAIN payload, native controls, 8 GiB `mkfs.exfat` card with synthetic series of
+6 and 3 frames and a 4-shot pixel-shift group):
+
+- Boot to the shooting screen, card mounted; the menu row reads *Pixel shift / stack merge*.
+- The page lists `DSC_0060 4 shots`, `DSC_0020 3 AVG/MED`, `DSC_0001 6 AVG/MED`; *Select all unmerged* selects the
+  pixel-shift group and the two AVG rows only.
+- Merging `DSC_0020 3 AVG` and `DSC_0020 3 MED` in the camera firmware: *2/2 Done*; `DSC_0020_AVG.NEF` and
+  `DSC_0020_MED.NEF` are **byte-identical** to the host outputs; the rescan shows both rows *merged* and does not take
+  the outputs as new frames; `PSMERGE.LOG` reports status 0; `fsck.exfat` finds the card clean.
+- Emulator timings are not camera timings. The pixel-shift merge was not run in the emulator.
 
 ## Limits
 
