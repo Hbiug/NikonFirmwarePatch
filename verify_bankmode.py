@@ -258,7 +258,27 @@ def pixelshift_windows(eg0, eg1):
     return out
 
 
-def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False, lossless_he=False, budget_us=STOP_BUDGET_US):
+def merge_windows(eg0, eg1):
+    """--stack-merge: pixel shift + stack merge (z8merge/src). The unit is compiled again from the repository source
+    and the v0.4.0 adapter run again on the stock image; every window must hold exactly those bytes (the reviewed AF
+    kernel included), so the output is the source in this repository and nothing else."""
+    import bankmode
+    from z8patch import shared
+    from z8prores.menu import Image
+    img = Image(eg0)
+    detail = bankmode.add_stack_merge(img, eg0, shared.Strings())
+    out = {}
+    for e in img.edits:
+        at, n = e['offset'], e['end'] - e['offset']
+        require(eg0[at:at + n] == e['old'] and eg1[at:at + n] == e['new'],
+                f'merge window {at:#x} differs from a rebuild of z8merge/src ({e["purpose"]})')
+        out[f'merge {at:#x}'] = (at, n)
+    out['_detail'] = detail
+    return out
+
+
+def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False, lossless_he=False, budget_us=STOP_BUDGET_US,
+           stack_merge=False):
     require_official_input(stock_raw)
     ref, new = Package(stock_raw), Package(out_raw)
     require(len(new.eg) == len(ref.eg) and binascii.crc_hqx(new.eg, 0) == 0, 'EG length or CRC')
@@ -270,7 +290,13 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
     require(eg1[0x14EAA90:0x14EAA98] == ident and eg1[len(eg1) - 11:len(eg1) - 3] == ident, 'identity text')
     allowed = windows(version, tag, len(eg1), eg0)
     pc = precapture_windows(eg0, eg1, lossless_he, budget_us) if precapture else {}
-    pc.update(pixelshift_windows(eg0, eg1) if pixelshift else {})
+    merge_detail = None
+    if pixelshift and stack_merge:
+        mw = merge_windows(eg0, eg1)
+        merge_detail = mw.pop('_detail')
+        pc.update(mw)
+    elif pixelshift:
+        pc.update(pixelshift_windows(eg0, eg1))
     require(not any(a < s + n and s < a + m for a, m in pc.values() for s, n in allowed.values()),
             'pre-capture window overlaps a menu-bank window')
     allowed.update(pc)
@@ -815,7 +841,8 @@ def verify(stock_raw, out_raw, version, tag, precapture=False, pixelshift=False,
     bc = verify_bank_carry(eg0, eg1)
     if precapture or pixelshift:
         require(set(pc) <= {w for r in report for w in r['windows']}, 'pre-capture / pixel-shift window unchanged')
-    return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), lossless_he=bool(lossless_he), stop_budget_us=budget_us if precapture else None, changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
+    return dict(status='VERIFIED', precapture=bool(precapture), pixelshift=bool(pixelshift), stack_merge=merge_detail,
+                lossless_he=bool(lossless_he), stop_budget_us=budget_us if precapture else None, changed_ranges=len(report), windows=sorted({w for r in report for w in r['windows']}),
                 gate=hex(gate), native=hex(native[0]), link_wrappers=wrappers, custom_frame=dict(draw=hex(draw), pick=hex(pa), page=hex(page)), auto_iso=ai, bank_carry=bc, menu_switch=hex(menu_switch), output_sha256=sha(out_raw))
 
 
@@ -1007,9 +1034,10 @@ def main():
     ap.add_argument('--pixelshift', action='store_true', help='the output includes the toolkit pixel-shift merge')
     ap.add_argument('--lossless-he', action='store_true', help='with --precapture: built with --lossless-he')
     ap.add_argument('--stop-budget', type=float, default=STOP_BUDGET_US / 1e6, help='with --precapture: built with --stop-budget')
+    ap.add_argument('--stack-merge', action='store_true', help='with --pixelshift: built with --stack-merge (needs clang)')
     a = ap.parse_args()
     print(json.dumps(verify(a.stock.read_bytes(), a.output.read_bytes(), a.version, a.tag, a.precapture, a.pixelshift,
-                            a.lossless_he, round(a.stop_budget * 1e6)), indent=2))
+                            a.lossless_he, round(a.stop_budget * 1e6), a.stack_merge), indent=2))
 
 
 if __name__ == '__main__':

@@ -139,7 +139,61 @@ def add_pixelshift(img, eg, strings):
                 strings=list(range(3142, 3147)), recipe='toolkit v0.4.0 pixel shift (photo-tools group)')
 
 
-def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=False, budget_us=STOP_BUDGET_US):
+MERGE_SOURCE = Path(__file__).resolve().parent / 'z8merge/src/ps8.c'
+MERGE_CAVE, MERGE_LIMIT = 0x40990000, 0x409D8000           # the pixel-shift unit's cave
+MERGE_TEXT = {
+    'en': ('Pixel shift / stack merge',
+           'Pixel shift: 4/8/16/32-shot groups into NEFX. Stack: series of 2-256 consecutive shots (FX, L, 14-bit '
+           'lossless RAW, same settings, at most 120 s apart) into one NEF: AVG (mean) or MED (median, up to 64 '
+           'shots). Existing files are kept. MENU returns. MENU cancels a running merge.',
+           '\uefffSelect', '\uea82\uea83Back', 'Last merge result'),
+}
+
+
+def compile_merge(compiler='clang'):
+    """The combined merge unit (z8merge/src: the v0.4.0 pixel-shift sources + the stack merge), compiled here."""
+    import subprocess
+    import tempfile
+    from z8patch.compiled import FLAGS
+    from z8patch.linker import link
+    with tempfile.TemporaryDirectory(prefix='z8-merge-') as folder:
+        obj = Path(folder) / 'merge.o'
+        cmd = [compiler, *FLAGS, '-DPS11_REVIEW_LAYOUT=0x409ec800ull', '-c', str(MERGE_SOURCE), '-o', str(obj)]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        require(result.returncode == 0, 'Compiler failed: ' + result.stderr[-5000:])
+        code, _sections, symbols, _relocations = link(obj.read_bytes(), MERGE_CAVE, MERGE_LIMIT, 'psm_menu_action')
+    version = subprocess.check_output([compiler, '--version'], text=True).splitlines()[0]
+    return code, symbols, version
+
+
+def add_stack_merge(img, eg, strings, compiler='clang'):
+    """Pixel shift + stack merge: the v0.4.0 pixel-shift adapter with the combined unit compiled from z8merge/src in
+    place of the reviewed pixel-shift binary (the reviewed AF kernel is kept); English menu texts name both."""
+    import z8pixelshift_v040.patcher as pp
+    recipe = json.loads(PIXELSHIFT_RECIPE.read_text())
+    af = (Path(__file__).resolve().parent / recipe['af']['resource']).read_bytes()
+    require(len(af) == recipe['af']['bytes'] and sha(af) == recipe['af']['sha256'],
+            f'{recipe["af"]["resource"]} is not the reviewed v0.4.0 binary')
+    code, symbols, compiler_version = compile_merge(compiler)
+    stock_text = dict(pp.MENU_TEXT)
+    pp.MENU_TEXT.update(MERGE_TEXT)
+    try:
+        part, detail = pp.build_main(eg, code, symbols, af, strings)
+    finally:
+        pp.MENU_TEXT.clear()
+        pp.MENU_TEXT.update(stock_text)
+    rows = sorted(part.edits, key=lambda e: e['offset'])
+    for e in rows:
+        require(all(not (e['offset'] < o['end'] and o['offset'] < e['end']) for o in img.edits),
+                f'Merge edit {e["offset"]:#x} overlaps an earlier edit')
+        img.put(e['offset'], e['new'], 'merge: ' + e['purpose'])
+    return dict(code_sha256=sha(code), code_bytes=len(code), cave=hex(MERGE_CAVE), end=hex(MERGE_CAVE + len(code)),
+                compiler=compiler_version, af_sha256=recipe['af']['sha256'], edits=len(rows),
+                strings=list(range(3142, 3147)), source='z8merge/src (v0.4.0 pixel shift + stack merge)')
+
+
+def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=False, budget_us=STOP_BUDGET_US,
+          stack_merge=False):
     require(len(eg) == 81807711 and sha(eg) == STOCK_EG_SHA, 'Incompatible input: exact original C3.11 EG required')
     require(re.fullmatch(r'[a-z][0-9]', tag), 'Tag must be a lowercase letter and digit')
     public = public_words(version)
@@ -150,7 +204,9 @@ def build(eg, version, tag, precapture=False, pixelshift=False, lossless_he_=Fal
     img, detail = bp.build_main(eg, strings)
     if precapture:
         detail['precapture'] = add_precapture(img, eg, lossless_he_, budget_us)
-    if pixelshift:
+    if pixelshift and stack_merge:
+        detail['merge'] = add_stack_merge(img, eg, strings)
+    elif pixelshift:
         detail['pixelshift'] = add_pixelshift(img, eg, strings)
     detail['shared_strings'] = strings.emit(img)
     detail['loader'] = shared.loader(img, ['pixelshift'] if pixelshift else [])
@@ -189,8 +245,12 @@ def main():
     ap.add_argument('--pixelshift', action='store_true',
                     help="Also add the toolkit v0.4.0 in-camera pixel-shift merge (needs resources/pixelshift-v0.4.0.bin and "
                          "resources/pixelshift-af-v0.4.0.bin, see README)")
+    ap.add_argument('--stack-merge', action='store_true',
+                    help='With --pixelshift: the merge page also merges series of ordinary NEFs by mean / median into a '
+                         'NEF (z8merge/src compiled with clang in place of the reviewed pixel-shift binary)')
     ap.add_argument('--output', type=Path, required=True, help='New output directory; must not already exist')
     a = ap.parse_args()
+    require(a.pixelshift or not a.stack_merge, '--stack-merge needs --pixelshift')
     require(a.firmware.is_file() and a.firmware.stat().st_size == PACKAGE_BYTES, 'Unsupported firmware length')
     require(not a.output.exists(), 'Output directory already exists; use a new directory')
     data = a.firmware.read_bytes()
@@ -199,12 +259,14 @@ def main():
     require(a.precapture or not a.lossless_he, '--lossless-he needs --precapture')
     budget_us = round(a.stop_budget * 1e6)
     require(a.precapture or budget_us == STOP_BUDGET_US, '--stop-budget needs --precapture')
-    eg, report = build(package.eg, a.version, a.tag, a.precapture, a.pixelshift, a.lossless_he, budget_us)
+    eg, report = build(package.eg, a.version, a.tag, a.precapture, a.pixelshift, a.lossless_he, budget_us,
+                       a.stack_merge)
     module_name = 'eg2070_' + a.version.replace('.', '') + a.tag + '.bi'
     packet, checked = package.replace_eg(eg, module_name)
     name = 'Z_8_' + a.version.replace('.', '') + '.bin'
     report['feature'] = '+'.join(['menu-bank-behavior'] + [n for n, on in (('precapture', a.precapture),
-                                                                            ('pixelshift', a.pixelshift)) if on])
+                                                                            ('pixelshift', a.pixelshift),
+                                                                            ('stack-merge', a.stack_merge)) if on])
     report.update(status='BUILT', input_sha256=package.sha256, input_filename=a.firmware.name,
                   output_sha256=sha(packet), output_bytes=len(packet), output_filename=name,
                   output_eg_sha256=sha(eg), input_modules=package.modules, output_modules=checked.modules,
