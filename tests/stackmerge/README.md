@@ -16,6 +16,9 @@ for i in 1 2 3 4; do python3 mk_synthetic_nef.py root/A/DCIM/100NCZ_8/DSC_006$i.
 ./hj root runmed                   # every median row
 ./hj root check    root/A/DCIM/100NCZ_8/DSC_0001_AVG.NEF root/A/DCIM/100NCZ_8/DSC_000[1-5].NEF   # expect 0 differing samples
 ./hj root checkmed root/A/DCIM/100NCZ_8/DSC_0001_MED.NEF root/A/DCIM/100NCZ_8/DSC_000[1-5].NEF
+./hj root cycle                    # the RAMP row's OK cycle, targets with their ramp, job refusals
+./hj root runramp down             # every RAMP row with that ramp (up / down / both)
+./hj root checkramp down root/A/DCIM/100NCZ_8/DSC_0001_RDN.NEF root/A/DCIM/100NCZ_8/DSC_000[1-5].NEF
 ```
 
 `H_ALLOC_LIMIT=<bytes>` limits the host heap to exercise smaller bands. `roundtrip.c` checks that decoding a real

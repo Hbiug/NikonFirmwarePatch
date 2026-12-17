@@ -10,6 +10,7 @@ typedef struct {
  uint32_t selected[PSM_SCAN_GROUPS/32];
  uint16_t targets[PSM_SCAN_GROUPS];
  uint32_t target_count;
+ uint8_t ramp[PSM_SCAN_GROUPS];        /* chosen ramp (psm_ramp) of each selected PSM_KIND_RAMP group, by group */
 } psb_browser;
 int psb_identity_at(const psb_browser *,uint32_t,psb_identity *);
 int psb_find_identity(const psm_scan *,const psb_identity *,uint32_t *);

@@ -809,7 +809,7 @@ static void group_label(const psm_scan *s, const psm_group *g, char *where, char
    group, newest first (PSM_MODE_ALL). An error of one group ends the job only when the next group could not do
    better (cancel, write error, no memory); the result is PSM_OK when every target was merged, else the first error. */
 /* stack merge (lexp_job.c, included after this file): mean or median of a series of ordinary NEFs into a NEF */
-static int lexp_merge_group(const psm_platform *, const psm_scan *, const psm_group *, card_job *, uint32_t *);
+static int lexp_merge_group(const psm_platform *, const psm_scan *, const psm_group *, card_job *, uint32_t *, uint32_t);
 
 static int camera_job(const psm_platform *p, uint32_t mode, const psm_scan *published,
                       const uint16_t *chosen,uint32_t chosen_count,psm_summary *summary)
@@ -818,6 +818,7 @@ static int camera_job(const psm_platform *p, uint32_t mode, const psm_scan *publ
     card_job *j = 0;
     void *scan_memory = 0, *job_memory = 0, *log_memory = 0;
     uint16_t targets[PSM_SCAN_GROUPS];
+    uint8_t ramps[PSM_SCAN_GROUPS];   /* ramp of each PSM_KIND_RAMP target, 0 for the others */
     uint32_t ntargets = 0;
     int status;
     char log_card = 0;
@@ -888,12 +889,15 @@ static int camera_job(const psm_platform *p, uint32_t mode, const psm_scan *publ
     if(published){
         if(!chosen||!chosen_count||chosen_count>PSM_SCAN_GROUPS||s->ngroups>PSM_SCAN_GROUPS){status=PSM_BAD_PLAN;goto finished;}
         for(uint32_t i=0;i<chosen_count;++i){
-            if(chosen[i]>=s->ngroups||!psm_group_mergeable(&s->groups[chosen[i]])){status=PSM_BAD_GROUP;goto finished;}
-            for(uint32_t k=0;k<i;++k)if(chosen[i]==chosen[k]){status=PSM_BAD_GROUP;goto finished;}
-            targets[i]=chosen[i];
+            uint32_t index=chosen[i]&PSM_TARGET_INDEX,ramp=chosen[i]>>PSM_TARGET_RAMP_SHIFT;
+            if(index>=s->ngroups||!psm_group_mergeable(&s->groups[index])){status=PSM_BAD_GROUP;goto finished;}
+            /* a weighted mean needs its ramp, every other kind none */
+            if(s->groups[index].kind==PSM_KIND_RAMP?ramp<PSM_RAMP_UP||ramp>PSM_RAMP_BOTH:ramp!=0){status=PSM_BAD_PLAN;goto finished;}
+            for(uint32_t k=0;k<i;++k)if(index==targets[k]){status=PSM_BAD_GROUP;goto finished;}
+            targets[i]=(uint16_t)index;ramps[i]=(uint8_t)ramp;
         }
         ntargets=chosen_count;
-    }else ntargets=psm_targets(s, mode, targets);
+    }else{ntargets=psm_targets(s, mode, targets);for(uint32_t i=0;i<ntargets;++i)ramps[i]=0;}
     summary->targets=ntargets;
     if (!s->ngroups) {
         status = PSM_BAD_CONFIG;
@@ -932,8 +936,10 @@ static int camera_job(const psm_platform *p, uint32_t mode, const psm_scan *publ
         if(g->kind!=PSM_KIND_SHIFT){
             /* stack merge: bands shrink by themselves under memory pressure; no I/O worker, no retry */
             j->clock.platform=p;
-            result=lexp_merge_group(p,s,g,j,&rows);
-            lput(&l,g->kind==PSM_KIND_MEDIAN?"stack median":"stack mean");lkey(&l,"target",i+1);
+            result=lexp_merge_group(p,s,g,j,&rows,ramps[i]);
+            lput(&l,g->kind==PSM_KIND_MEDIAN?"stack median":g->kind!=PSM_KIND_RAMP?"stack mean":
+                     ramps[i]==PSM_RAMP_UP?"stack ramp up":ramps[i]==PSM_RAMP_DOWN?"stack ramp down":"stack ramp both");
+            lkey(&l,"target",i+1);
             lstatus(&l,result);log_times(&l,&j->times);lput(&l,"\n");
         }else
         for(uint32_t attempt=0;attempt<4;++attempt){

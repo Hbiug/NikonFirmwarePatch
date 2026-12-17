@@ -26,8 +26,15 @@ typedef struct {
 #define LEXP_MAX_FRAMES 256u
 #define LEXP_MIN_FRAMES 2u
 #define LEXP_MEDIAN_MAX 64u
-/* group kinds: pixel-shift group, stack series merged by mean, the same series merged by median */
-enum psm_kind {PSM_KIND_SHIFT=0, PSM_KIND_MEAN=1, PSM_KIND_MEDIAN=2};
+/* group kinds: pixel-shift group, stack series merged by mean, the same series merged by median, the same series
+   merged by a weighted mean whose linear weight ramp (up, down or both) is chosen on the page */
+enum psm_kind {PSM_KIND_SHIFT=0, PSM_KIND_MEAN=1, PSM_KIND_MEDIAN=2, PSM_KIND_RAMP=3};
+/* ramp of a PSM_KIND_RAMP target: weights 1..n (up), n..1 (down), min(i+1, n-i) (both) for frames i = 0..n-1.
+   psm_merged_ref.kind of a ramp output: PSM_KIND_RAMP - 1 + ramp (3, 4, 5). */
+enum psm_ramp {PSM_RAMP_NONE=0, PSM_RAMP_UP=1, PSM_RAMP_DOWN=2, PSM_RAMP_BOTH=3};
+/* a selected-job target: the group index, and the ramp of a PSM_KIND_RAMP group in the bits above it */
+#define PSM_TARGET_INDEX 0x0FFFu
+#define PSM_TARGET_RAMP_SHIFT 12u
 #define PSM_SCAN_CACHE 4096u
 #define PSM_DIR_PATH 24u               /* "B:\DCIM\" + a folder name of at most 12 characters */
 #define PSM_NO_FRAME 0xFFFFu
@@ -42,7 +49,7 @@ typedef struct { uint16_t dir; uint8_t kind; char stem[13]; } psm_merged_ref;
 typedef struct {
     uint32_t start, group, count, mask;
     uint8_t card;                      /* 'A' or 'B' */
-    uint8_t duplicate, merged;
+    uint8_t duplicate, merged;         /* PSM_KIND_RAMP: bit ramp-1 per ramp already merged */
     uint8_t status;                    /* first refusal of a frame of this group, 0 if none */
     uint8_t kind;                      /* psm_kind */
     char time[20];

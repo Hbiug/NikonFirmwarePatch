@@ -130,6 +130,18 @@ finished:
 /* A bounded native window owns one dynamic text slot per row. Rebinding a
    changed slot resets the stock glyph cache; reusing one slot while drawing
    leaves cached row labels stale when selection or page changes. */
+/* The kind word of a row (a weighted-mean row shows its chosen ramp) and whether that output exists already. */
+static enum ps9_label row_kind(const psm_group *g,uint32_t ramp){
+    if(g->kind==PSM_KIND_MEAN)return UI_MEAN;
+    if(g->kind==PSM_KIND_MEDIAN)return UI_MEDIAN;
+    if(g->kind==PSM_KIND_RAMP)return ramp==PSM_RAMP_UP?UI_RAMP_UP:ramp==PSM_RAMP_DOWN?UI_RAMP_DOWN:
+                                     ramp==PSM_RAMP_BOTH?UI_RAMP_BOTH:UI_RAMP;
+    return UI_SHOTS;
+}
+static int row_merged(const psm_group *g,uint32_t ramp){
+    if(g->kind!=PSM_KIND_RAMP)return g->merged!=0;
+    return ramp>=PSM_RAMP_UP&&ramp<=PSM_RAMP_BOTH?(g->merged>>(ramp-1))&1:g->merged!=0;
+}
 static void browser_label(uint32_t row,char text[50]){
     psb_browser *b=&R->browser;char *end=text;
     if(b->phase==PSB_SCANNING){*copy(text,ui_label(UI_SCAN))=0;return;}
@@ -144,6 +156,7 @@ static void browser_label(uint32_t row,char text[50]){
     if(row==23){*copy(text,ui_label(UI_NEXT))=0;return;}
     row=R->window_first+row-2;if(row>=b->scan->ngroups){text[0]=0;return;}
     const psm_group *g=&b->scan->groups[b->scan->order[row]];char path[128];path[0]=0;
+    uint32_t ramp=b->ramp[b->scan->order[row]];
     unsigned found=0;for(unsigned i=0;i<g->count;++i){
         if(psm_frame_present(g,i)){++found;if(!path[0])psm_frame_path(b->scan,g,i,path);}
     }
@@ -160,9 +173,9 @@ static void browser_label(uint32_t row,char text[50]){
     if(ui_language()&&g->status){*copy(end,ui_status(g->status))=0;return;}
     if(found!=g->count){end=decimal(end,found);*end++='/';}
     end=decimal(end,g->count);
-    if(!ui_language()||found==g->count)end=copy(end,ui_label(g->kind==PSM_KIND_MEAN?UI_MEAN:g->kind==PSM_KIND_MEDIAN?UI_MEDIAN:UI_SHOTS));
+    if(!ui_language()||found==g->count)end=copy(end,ui_label(row_kind(g,ramp)));
     end=copy(end,g->duplicate?ui_label(UI_DUPLICATE):g->status?ui_status(g->status):
-                  found!=g->count?ui_label(UI_MISSING):g->merged?ui_label(UI_MERGED):ui_label(UI_NEW));*end=0;
+                  found!=g->count?ui_label(UI_MISSING):row_merged(g,ramp)?ui_label(UI_MERGED):ui_label(UI_NEW));*end=0;
 }
 __attribute__((noinline)) static void browser_bind_text(void *node,uint32_t index,const char *text,int force){
     if(index>=BROWSER_TEXT_COUNT)return;uint32_t slot=BROWSER_TEXT_BASE+index;
@@ -191,13 +204,14 @@ __attribute__((noinline)) static void browser_bind_text(void *node,uint32_t inde
 }
 static void browser_status(uint32_t row,char text[50]){
     const psm_group *g=&R->scan->groups[R->scan->order[row]];
+    uint32_t ramp=R->browser.ramp[R->scan->order[row]];
     char *end=text;unsigned found=0;
     for(unsigned i=0;i<g->count;++i)found+=(unsigned)psm_frame_present(g,i);
     if(g->status){*copy(end,ui_status(g->status))=0;return;}
     if(found!=g->count){end=decimal(end,found);*end++='/';}
-    end=decimal(end,g->count);end=copy(end,ui_label(g->kind==PSM_KIND_MEAN?UI_MEAN:g->kind==PSM_KIND_MEDIAN?UI_MEDIAN:UI_SHOTS));
+    end=decimal(end,g->count);end=copy(end,ui_label(row_kind(g,ramp)));
     *copy(end,g->duplicate?ui_label(UI_DUPLICATE):found!=g->count?ui_label(UI_MISSING):
-              g->merged?ui_label(UI_MERGED):ui_label(UI_NEW))=0;
+              row_merged(g,ramp)?ui_label(UI_MERGED):ui_label(UI_NEW))=0;
 }
 __attribute__((noinline)) static void browser_status_leaf(void *page,unsigned i,void *parent){
     if(i<2||i>=22||!ui_language())return;

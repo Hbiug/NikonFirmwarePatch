@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Long exposure merge: the average of a sequence of ordinary Z 8 NEFs (FX, L, 14-bit lossless compressed), written
-   as a new NEF: the first frame's file with its raw data replaced by the rounded mean of every frame.
+   as a new NEF: the first frame's file with its raw data replaced by the rounded mean of every frame (or their
+   median, or a weighted mean with a linear weight ramp over the frames).
 
    Memory and file handles do not grow with the number of frames: the image is processed in bands of rows. For each
    band every frame is opened, its decoder (kept between bands) continues through the band's rows into a 32-bit
@@ -85,9 +86,9 @@ static int lexp_write(void *context, const uint8_t *data, uint32_t bytes)
     return 0;
 }
 
-/* <folder>\<first frame's stem>_AVG.NEF (median: _MED.NEF), else _2 .. _99; the temporary name is
-   <folder>\LEXP_TMP.TMP */
-static int lexp_names(card_job *j, const psm_platform *p, char *temporary, int median)
+/* <folder>\<first frame's stem><suffix>.NEF (_AVG mean, _MED median, _RUP / _RDN / _RBT weighted mean), else
+   _2 .. _99; the temporary name is <folder>\LEXP_TMP.TMP */
+static int lexp_names(card_job *j, const psm_platform *p, char *temporary, const char *avg)
 {
     const char *first = j->paths[0];
     uint32_t n = length(first), slash = 0, dot = n;
@@ -106,7 +107,6 @@ static int lexp_names(card_job *j, const psm_platform *p, char *temporary, int m
     }
     for (uint32_t number = 1; number < 100; ++number) {
         uint32_t at = dot;
-        const char *avg = median ? "_MED" : "_AVG";
         static const char ext[] = ".NEF";
         for (uint32_t k = 0; k < dot; ++k)
             j->final_path[k] = first[k];
@@ -182,7 +182,15 @@ static void lexp_median_row(const uint16_t *values, uint32_t rows, uint32_t r, u
     }
 }
 
-/* Rounded mean of n frames: (sum + n/2) / n. */
+/* Linear weight of frame i (0-based) of n for a ramp: up 1..n, down n..1, both min(i+1, n-i); 1 without a ramp.
+   The sum of the weights is at most 256*257/2 = 32896, so a 14-bit (even 16-bit) weighted sum fits 32 bits. */
+static uint32_t lexp_weight(uint32_t ramp, uint32_t i, uint32_t n)
+{
+    uint32_t up = i + 1, down = n - i;
+    return ramp == PSM_RAMP_UP ? up : ramp == PSM_RAMP_DOWN ? down : ramp == PSM_RAMP_BOTH ? (up < down ? up : down) : 1;
+}
+
+/* Rounded (weighted) mean: (sum + n/2) / n, n the frame count or the sum of the weights. */
 static void lexp_mean(const uint32_t *sum, uint16_t *out, uint32_t width, uint32_t n)
 {
     uint32_t half = n / 2;
@@ -191,7 +199,7 @@ static void lexp_mean(const uint32_t *sum, uint16_t *out, uint32_t width, uint32
 }
 
 static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_group *g, card_job *j,
-                            uint32_t *rows_done)
+                            uint32_t *rows_done, uint32_t ramp)
 {
     void *cache_memory = 0, *acc_memory = 0, *row_memory = 0;
     uint8_t *cache;
@@ -199,6 +207,7 @@ static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_
     uint16_t *row_in, *row_out;
     uint32_t n = g->count, opened = 0, band = LEXP_BAND_ROWS, width, height, count_at = 0, done = 0;
     int median = g->kind == PSM_KIND_MEDIAN;
+    uint32_t weights = 0;                     /* sum of the frame weights (the frame count without a ramp) */
     uint16_t *values = 0;                     /* median: every frame's rows of the band */
     uint32_t per_row;
     int status = PSM_BAD_GROUP, created = 0;
@@ -222,6 +231,10 @@ static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_
     }
     if (n < LEXP_MIN_FRAMES || n > (median ? LEXP_MEDIAN_MAX : LEXP_MAX_FRAMES) || g->kind == PSM_KIND_SHIFT)
         return PSM_BAD_GROUP;
+    if (g->kind == PSM_KIND_RAMP ? ramp < PSM_RAMP_UP || ramp > PSM_RAMP_BOTH : ramp != 0)
+        return PSM_BAD_PLAN;
+    for (uint32_t i = 0; i < n; ++i)
+        weights += lexp_weight(ramp, i, n);
     if (p->progress) p->progress(p->context, 0, 0);
     cache_memory = p->allocate(p->context, LEXP_CACHE + 64u);
     if (!cache_memory) {
@@ -297,7 +310,8 @@ static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_
     width = j->nefs[0].width;
     height = j->nefs[0].height;
     PSM_PHASE(p, PSM_PHASE_NAME, 0, 0);
-    status = lexp_names(j, p, temporary, median);
+    status = lexp_names(j, p, temporary, median ? "_MED" : ramp == PSM_RAMP_UP ? "_RUP" : ramp == PSM_RAMP_DOWN ?
+                        "_RDN" : ramp == PSM_RAMP_BOTH ? "_RBT" : "_AVG");
     if (status) goto finished;
     if (p->exists(p->context, temporary)) {
         p->remove(p->context, temporary);
@@ -393,12 +407,16 @@ static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_
                     if (status) goto finished;
                     continue;
                 }
-                uint32_t *sum = acc + r * width;
+                uint32_t *sum = acc + r * width, w = lexp_weight(ramp, i, n);
                 status = psm_nef_row(nef, first + r, row_in, width);
                 t->decode += now(p) - d0;
                 if (status) goto finished;
-                for (uint32_t x = 0; x < width; ++x)
-                    sum[x] += row_in[x];
+                if (w == 1)
+                    for (uint32_t x = 0; x < width; ++x)
+                        sum[x] += row_in[x];
+                else
+                    for (uint32_t x = 0; x < width; ++x)
+                        sum[x] += w * row_in[x];
             }
             status = PSM_READ_ERROR;
             if (p->close(p->context, h->fd)) {
@@ -415,7 +433,7 @@ static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_
             if (median)
                 lexp_median_row(values, rows, r, row_out, width, n);
             else
-                lexp_mean(acc + r * width, row_out, width, n);
+                lexp_mean(acc + r * width, row_out, width, weights);
             if (lexp_enc_row(&enc, row_out)) {
                 status = PSM_WRITE_ERROR;
                 goto finished;

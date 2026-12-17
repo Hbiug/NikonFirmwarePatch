@@ -135,7 +135,8 @@ static int greject(int st,uint32_t site,uint32_t first,uint32_t second,const cha
     psm_group_reject(site,first,second,path);return st;
 }
 /* PS7: <stem>_MERGED.NEFX or <stem>_MERGED_<n>.NEFX, n = 2..99 without a leading zero (PS1 choose_output); the stem
-   of an 8.3 NEF name has 1..8 characters. Stack merge: <stem>_AVG[_n].NEF (mean) and <stem>_MED[_n].NEF (median).
+   of an 8.3 NEF name has 1..8 characters. Stack merge: <stem>_AVG[_n].NEF (mean), <stem>_MED[_n].NEF (median) and
+   <stem>_RUP / _RDN / _RBT[_n].NEF (weighted mean, ramp up / down / both).
    Returns the stem length and sets the kind, 0 for any other name. */
 static unsigned gmerged(const char *name,unsigned n,uint8_t *kind) {
     unsigned e;const char *tail;unsigned tail_length;
@@ -150,6 +151,9 @@ static unsigned gmerged(const char *name,unsigned n,uint8_t *kind) {
     if(tail){if(!gieq(name+e-tail_length,tail,tail_length))return 0;}
     else if(gieq(name+e-4,"_AVG",4))*kind=PSM_KIND_MEAN;
     else if(gieq(name+e-4,"_MED",4))*kind=PSM_KIND_MEDIAN;
+    else if(gieq(name+e-4,"_RUP",4))*kind=PSM_KIND_RAMP-1+PSM_RAMP_UP;
+    else if(gieq(name+e-4,"_RDN",4))*kind=PSM_KIND_RAMP-1+PSM_RAMP_DOWN;
+    else if(gieq(name+e-4,"_RBT",4))*kind=PSM_KIND_RAMP-1+PSM_RAMP_BOTH;
     else return 0;
     e-=tail_length;return e>=1&&e<=8?e:0;
 }
@@ -334,7 +338,8 @@ int psm_scan_cards(const psm_platform *p,psm_scan *s) {
     }
     if(!present)return PSM_NO_CARD;
     /* stack merge: only series of LEXP_MIN_FRAMES or more are groups; each series of at most LEXP_MEDIAN_MAX frames
-       is listed a second time for the median (group 1, so the mean row comes first) */
+       is listed a second time for the median (group 1, so the mean row comes first), and every series a third time
+       for the weighted mean (group 0, last) */
     {uint32_t kept=0;
      for(uint32_t i=0;i<s->ngroups;++i){const psm_group *g=&s->groups[i];
          if(g->kind==PSM_KIND_MEAN&&g->count<LEXP_MIN_FRAMES)continue;
@@ -343,15 +348,22 @@ int psm_scan_cards(const psm_platform *p,psm_scan *s) {
      for(uint32_t i=0;i<kept;++i){const psm_group *g=&s->groups[i];
          if(g->kind!=PSM_KIND_MEAN||g->count>LEXP_MEDIAN_MAX)continue;
          if(s->ngroups==PSM_SCAN_GROUPS){++s->series_dropped;continue;}
-         psm_group *t=&s->groups[s->ngroups++];gcopy(t,g,sizeof(psm_group));t->kind=PSM_KIND_MEDIAN;t->group=1;}}
+         psm_group *t=&s->groups[s->ngroups++];gcopy(t,g,sizeof(psm_group));t->kind=PSM_KIND_MEDIAN;t->group=1;}
+     for(uint32_t i=0;i<kept;++i){const psm_group *g=&s->groups[i];
+         if(g->kind!=PSM_KIND_MEAN)continue;
+         if(s->ngroups==PSM_SCAN_GROUPS){++s->series_dropped;continue;}
+         psm_group *t=&s->groups[s->ngroups++];gcopy(t,g,sizeof(psm_group));t->kind=PSM_KIND_RAMP;t->group=0;}}
     /* merged: the first frame's folder holds <its stem>_MERGED[_n].NEFX (stack merge: _AVG / _MED[_n].NEF) */
     for(uint32_t i=0;i<s->ngroups;++i) {
         psm_group *g=&s->groups[i];
         if(g->frames[0]==PSM_NO_FRAME)continue;
         const psm_frame_ref *f=&s->frames[g->frames[0]];unsigned stem=glen(f->name)-4;
-        for(uint32_t k=0;k<s->nmerged&&!g->merged;++k)
-            if(s->merged[k].kind==g->kind&&s->merged[k].dir==f->dir&&glen(s->merged[k].stem)==stem&&
-               gieq(s->merged[k].stem,f->name,stem))g->merged=1;
+        for(uint32_t k=0;k<s->nmerged;++k){
+            const psm_merged_ref *m=&s->merged[k];
+            if(m->dir!=f->dir||glen(m->stem)!=stem||!gieq(m->stem,f->name,stem))continue;
+            if(g->kind==PSM_KIND_RAMP){if(m->kind>=PSM_KIND_RAMP&&m->kind<PSM_KIND_RAMP+3)g->merged|=(uint8_t)(1u<<(m->kind-PSM_KIND_RAMP));}
+            else if(m->kind==g->kind)g->merged=1;
+        }
     }
     for(uint32_t i=0;i<s->ngroups;++i) {
         uint32_t k=i;
@@ -372,7 +384,7 @@ uint32_t psm_targets(const psm_scan *s,uint32_t mode,uint16_t *out) {
     uint32_t n=0;
     for(uint32_t i=0;i<s->ngroups&&(mode==PSM_MODE_ALL||!n);++i) {
         const psm_group *g=&s->groups[s->order[i]];
-        if(!g->merged&&g->kind!=PSM_KIND_MEDIAN&&psm_group_mergeable(g))out[n++]=s->order[i];
+        if(!g->merged&&g->kind!=PSM_KIND_MEDIAN&&g->kind!=PSM_KIND_RAMP&&psm_group_mergeable(g))out[n++]=s->order[i];
     }return n;
 }
 int psm_frame_path(const psm_scan *s,const psm_group *g,uint32_t i,char *out) {

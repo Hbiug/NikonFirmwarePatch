@@ -4,7 +4,8 @@
  * Native adapter: browser_fw.inc. Host integration: test_selection.py.
  */
 #include "browser.h"
-static void clear_selection(psb_browser *b){for(unsigned i=0;i<PSM_SCAN_GROUPS/32;i++)b->selected[i]=0;b->selected_count=0;b->target_count=0;}
+static void clear_selection(psb_browser *b){for(unsigned i=0;i<PSM_SCAN_GROUPS/32;i++)b->selected[i]=0;
+ for(unsigned i=0;i<PSM_SCAN_GROUPS;i++)b->ramp[i]=0;b->selected_count=0;b->target_count=0;}
 void psb_begin_scan(psb_browser *b,uint32_t generation){
  b->scan=0;b->generation=generation;b->phase=PSB_SCANNING;b->cursor=0;clear_selection(b);
 }
@@ -20,21 +21,25 @@ int psb_move(psb_browser *b,int delta){
  if(!b->scan->ngroups)k=0;else if(k>=b->scan->ngroups)k=b->scan->ngroups-1;
  b->cursor=(uint32_t)k;return 0;
 }
+/* A weighted-mean row cycles: not selected -> ramp up -> ramp down -> ramp both -> not selected. */
 int psb_toggle(psb_browser *b,uint32_t row){
  if(b->phase!=PSB_LIST||!b->scan||row>=b->scan->ngroups)return 1;
  uint32_t k=b->scan->order[row];if(!psm_group_mergeable(&b->scan->groups[k]))return 1;
- uint32_t mask=1u<<(k%32);if(b->selected[k/32]&mask){b->selected[k/32]&=~mask;--b->selected_count;}
- else {b->selected[k/32]|=mask;++b->selected_count;}return 0;
+ uint32_t mask=1u<<(k%32);int ramp=b->scan->groups[k].kind==PSM_KIND_RAMP;
+ if(b->selected[k/32]&mask){
+  if(ramp&&b->ramp[k]>=PSM_RAMP_UP&&b->ramp[k]<PSM_RAMP_BOTH){++b->ramp[k];return 0;}
+  b->selected[k/32]&=~mask;--b->selected_count;b->ramp[k]=0;}
+ else {b->selected[k/32]|=mask;++b->selected_count;b->ramp[k]=ramp?PSM_RAMP_UP:0;}return 0;
 }
 int psb_select_unmerged(psb_browser *b){
  if(b->phase!=PSB_LIST||!b->scan)return 1;clear_selection(b);
- for(unsigned i=0;i<b->scan->ngroups;i++){const psm_group *g=&b->scan->groups[b->scan->order[i]];if(!g->merged&&g->kind!=PSM_KIND_MEDIAN&&psm_group_mergeable(g))psb_toggle(b,i);}
+ for(unsigned i=0;i<b->scan->ngroups;i++){const psm_group *g=&b->scan->groups[b->scan->order[i]];if(!g->merged&&g->kind!=PSM_KIND_MEDIAN&&g->kind!=PSM_KIND_RAMP&&psm_group_mergeable(g))psb_toggle(b,i);}
  return 0;
 }
 int psb_confirm(psb_browser *b){
  if(b->phase!=PSB_LIST||!b->scan||!b->selected_count)return 1;
  b->target_count=0;
- for(unsigned i=0;i<b->scan->ngroups;i++){uint16_t k=b->scan->order[i];if(b->selected[k/32]&(1u<<(k%32)))b->targets[b->target_count++]=k;}
+ for(unsigned i=0;i<b->scan->ngroups;i++){uint16_t k=b->scan->order[i];if(b->selected[k/32]&(1u<<(k%32)))b->targets[b->target_count++]=(uint16_t)(k|(uint32_t)b->ramp[k]<<PSM_TARGET_RAMP_SHIFT);}
  if(b->target_count!=b->selected_count)return 1;
  b->phase=PSB_CONFIRM;return 0;
 }

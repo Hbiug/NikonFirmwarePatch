@@ -11,12 +11,13 @@ static const char *const ps9_status[3][19]={
 enum ps9_label {
  UI_TITLE,UI_SCAN,UI_CONFIRM,UI_GROUPS,UI_CANCEL,UI_SELECT,UI_ALL,UI_PREVIOUS,UI_NEXT,
  UI_SHOTS,UI_DUPLICATE,UI_MISSING,UI_MERGED,UI_NEW,UI_WAIT,UI_STOPPING,UI_STOP,
- UI_SCAN_SHORT,UI_OPEN,UI_PREPARE,UI_STARTING,UI_SECONDS,UI_OK,UI_MEAN,UI_MEDIAN,UI_LABEL_COUNT
+ UI_SCAN_SHORT,UI_OPEN,UI_PREPARE,UI_STARTING,UI_SECONDS,UI_OK,UI_MEAN,UI_MEDIAN,
+ UI_RAMP,UI_RAMP_UP,UI_RAMP_DOWN,UI_RAMP_BOTH,UI_LABEL_COUNT
 };
 static const char *const ps9_labels[3][UI_LABEL_COUNT]={
- {"Pixel shift / stack merge","Scanning cards...","Merge "," selected groups","Cancel","Merge selected (","Select all unmerged","Previous groups","Next groups"," shots ","duplicate","missing","merged","new","I/O wait","Stopping","Stop ","Scan ","Open ","Prepare ","Starting","s"," - OK"," AVG "," MED "},
- {"像素变化合成","正在扫描存储卡","确认合成 "," 组","取消","合成所选组 (","选择全部未合成","上一页","下一页","张","重复","不全","已合成","未合成","等待读写","正在取消","取消 ","扫描 ","打开 ","准备 ","正在开始","秒"," - 确定","张AVG ","张MED "},
- {"像素位移合成","正在掃描記憶卡","確認合成 "," 組","取消","合成所選組 (","選擇全部未合成","上一頁","下一頁","張","重複","不全","已合成","未合成","等候讀寫","正在取消","取消 ","掃描 ","開啟 ","準備 ","正在開始","秒"," - 確定","張AVG ","張MED "}
+ {"Pixel shift / stack merge","Scanning cards...","Merge "," selected groups","Cancel","Merge selected (","Select all unmerged","Previous groups","Next groups"," shots ","duplicate","missing","merged","new","I/O wait","Stopping","Stop ","Scan ","Open ","Prepare ","Starting","s"," - OK"," AVG "," MED "," RAMP "," RAMP UP "," RAMP DOWN "," RAMP BOTH "},
+ {"像素变化合成","正在扫描存储卡","确认合成 "," 组","取消","合成所选组 (","选择全部未合成","上一页","下一页","张","重复","不全","已合成","未合成","等待读写","正在取消","取消 ","扫描 ","打开 ","准备 ","正在开始","秒"," - 确定","张AVG ","张MED ","张RAMP ","张RAMP UP ","张RAMP DOWN ","张RAMP BOTH "},
+ {"像素位移合成","正在掃描記憶卡","確認合成 "," 組","取消","合成所選組 (","選擇全部未合成","上一頁","下一頁","張","重複","不全","已合成","未合成","等候讀寫","正在取消","取消 ","掃描 ","開啟 ","準備 ","正在開始","秒"," - 確定","張AVG ","張MED ","張RAMP ","張RAMP UP ","張RAMP DOWN ","張RAMP BOTH "}
 };
 /* Convert the fixed UTF-8 UI vocabulary to the original 24-unit slot. A result
    of 0 means unsupported/malformed/truncated text; no partial glyph is drawn. */
