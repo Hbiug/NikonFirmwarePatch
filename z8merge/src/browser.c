@@ -21,15 +21,16 @@ int psb_move(psb_browser *b,int delta){
  if(!b->scan->ngroups)k=0;else if(k>=b->scan->ngroups)k=b->scan->ngroups-1;
  b->cursor=(uint32_t)k;return 0;
 }
-/* A weighted-mean row cycles: not selected -> ramp up -> ramp down -> ramp both -> not selected. */
+/* A weighted-mean row cycles: not selected -> each ramp code 1..PSM_RAMP_CODES (up linear, up smooth, up exponential,
+   down ..., both ...) -> not selected. */
 int psb_toggle(psb_browser *b,uint32_t row){
  if(b->phase!=PSB_LIST||!b->scan||row>=b->scan->ngroups)return 1;
  uint32_t k=b->scan->order[row];if(!psm_group_mergeable(&b->scan->groups[k]))return 1;
  uint32_t mask=1u<<(k%32);int ramp=b->scan->groups[k].kind==PSM_KIND_RAMP;
  if(b->selected[k/32]&mask){
-  if(ramp&&b->ramp[k]>=PSM_RAMP_UP&&b->ramp[k]<PSM_RAMP_BOTH){++b->ramp[k];return 0;}
+  if(ramp&&b->ramp[k]>=1&&b->ramp[k]<PSM_RAMP_CODES){++b->ramp[k];return 0;}
   b->selected[k/32]&=~mask;--b->selected_count;b->ramp[k]=0;}
- else {b->selected[k/32]|=mask;++b->selected_count;b->ramp[k]=ramp?PSM_RAMP_UP:0;}return 0;
+ else {b->selected[k/32]|=mask;++b->selected_count;b->ramp[k]=ramp?1:0;}return 0;
 }
 int psb_select_unmerged(psb_browser *b){
  if(b->phase!=PSB_LIST||!b->scan)return 1;clear_selection(b);

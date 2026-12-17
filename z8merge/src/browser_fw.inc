@@ -134,13 +134,22 @@ finished:
 static enum ps9_label row_kind(const psm_group *g,uint32_t ramp){
     if(g->kind==PSM_KIND_MEAN)return UI_MEAN;
     if(g->kind==PSM_KIND_MEDIAN)return UI_MEDIAN;
-    if(g->kind==PSM_KIND_RAMP)return ramp==PSM_RAMP_UP?UI_RAMP_UP:ramp==PSM_RAMP_DOWN?UI_RAMP_DOWN:
-                                     ramp==PSM_RAMP_BOTH?UI_RAMP_BOTH:UI_RAMP;
+    if(g->kind==PSM_KIND_RAMP){
+        if(ramp<1||ramp>PSM_RAMP_CODES)return UI_RAMP;
+        uint32_t d=PSM_RAMP_DIRECTION(ramp);return d==PSM_RAMP_UP?UI_RAMP_UP:d==PSM_RAMP_DOWN?UI_RAMP_DOWN:UI_RAMP_BOTH;
+    }
     return UI_SHOTS;
+}
+/* the kind words of a row: " AVG ", " RAMP DOWN SMOOTH " ... */
+static char *row_kind_words(char *end,const psm_group *g,uint32_t ramp){
+    static const enum ps9_label shape[3]={UI_SHAPE_LINEAR,UI_SHAPE_SMOOTH,UI_SHAPE_EXP};
+    end=copy(end,ui_label(row_kind(g,ramp)));
+    if(g->kind==PSM_KIND_RAMP&&ramp>=1&&ramp<=PSM_RAMP_CODES)end=copy(end,ui_label(shape[PSM_RAMP_SHAPE(ramp)]));
+    return end;
 }
 static int row_merged(const psm_group *g,uint32_t ramp){
     if(g->kind!=PSM_KIND_RAMP)return g->merged!=0;
-    return ramp>=PSM_RAMP_UP&&ramp<=PSM_RAMP_BOTH?(g->merged>>(ramp-1))&1:g->merged!=0;
+    return ramp>=1&&ramp<=PSM_RAMP_CODES?(g->merged>>(ramp-1))&1:g->merged!=0;
 }
 static void browser_label(uint32_t row,char text[50]){
     psb_browser *b=&R->browser;char *end=text;
@@ -173,9 +182,14 @@ static void browser_label(uint32_t row,char text[50]){
     if(ui_language()&&g->status){*copy(end,ui_status(g->status))=0;return;}
     if(found!=g->count){end=decimal(end,found);*end++='/';}
     end=decimal(end,g->count);
-    if(!ui_language()||found==g->count)end=copy(end,ui_label(row_kind(g,ramp)));
-    end=copy(end,g->duplicate?ui_label(UI_DUPLICATE):g->status?ui_status(g->status):
-                  found!=g->count?ui_label(UI_MISSING):row_merged(g,ramp)?ui_label(UI_MERGED):ui_label(UI_NEW));*end=0;
+    /* kind and status words through a scratch buffer: a long folder/name and "RAMP DOWN SMOOTH duplicate" would not
+       fit the 50-byte row text; the row keeps its first 49 characters */
+    char tail[64];char *t=tail;
+    if(!ui_language()||found==g->count)t=row_kind_words(t,g,ramp);
+    t=copy(t,g->duplicate?ui_label(UI_DUPLICATE):g->status?ui_status(g->status):
+             found!=g->count?ui_label(UI_MISSING):row_merged(g,ramp)?ui_label(UI_MERGED):ui_label(UI_NEW));*t=0;
+    for(t=tail;*t&&end<text+49;)*end++=*t++;
+    *end=0;
 }
 __attribute__((noinline)) static void browser_bind_text(void *node,uint32_t index,const char *text,int force){
     if(index>=BROWSER_TEXT_COUNT)return;uint32_t slot=BROWSER_TEXT_BASE+index;
@@ -209,7 +223,7 @@ static void browser_status(uint32_t row,char text[50]){
     for(unsigned i=0;i<g->count;++i)found+=(unsigned)psm_frame_present(g,i);
     if(g->status){*copy(end,ui_status(g->status))=0;return;}
     if(found!=g->count){end=decimal(end,found);*end++='/';}
-    end=decimal(end,g->count);end=copy(end,ui_label(row_kind(g,ramp)));
+    end=decimal(end,g->count);end=row_kind_words(end,g,ramp);
     *copy(end,g->duplicate?ui_label(UI_DUPLICATE):found!=g->count?ui_label(UI_MISSING):
               row_merged(g,ramp)?ui_label(UI_MERGED):ui_label(UI_NEW))=0;
 }

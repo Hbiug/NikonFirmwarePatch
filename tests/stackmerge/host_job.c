@@ -7,9 +7,12 @@
           host_job <root> runmed            (scan, merge every unmerged series by median)
           host_job <root> check <output> <input>...   (decode with nef.c, compare the output with the rounded mean)
           host_job <root> checkmed <output> <input>... (same against the median)
-          host_job <root> runramp <up|down|both>     (scan, merge every unmerged series by weighted mean, that ramp)
-          host_job <root> checkramp <up|down|both> <output> <input>... (same against the rounded weighted mean)
-          host_job <root> cycle             (scan, check the page's OK cycle on a weighted-mean row and the targets) */
+          host_job <root> runramp <ramp>    (scan, merge every unmerged series by weighted mean with that ramp)
+          host_job <root> checkramp <ramp> <output> <input>... (same against the rounded weighted mean)
+          host_job <root> cycle             (scan, check the page's OK cycle on a weighted-mean row and the targets)
+          host_job . weights                (every ramp's integer weights for 2..256 frames against a double reference)
+          <ramp> = <up|down|both>-<linear|smooth|exp> (k1 names up, down, both = linear) */
+#include <math.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,14 +197,63 @@ static int fill(const char *path)
 }
 static int cmp16(const void *a, const void *b) { return (int)*(const uint16_t *)a - (int)*(const uint16_t *)b; }
 static int median_mode, ramp_mode;
-static uint32_t want_weight(uint32_t i, uint32_t n)   /* written apart from lexp_weight on purpose */
+/* written apart from lexp_weight on purpose: doubles, the formulas of group.h */
+static uint32_t reference_weight(uint32_t code, uint32_t i, uint32_t n)
 {
-    if (ramp_mode == 1) return i + 1;
-    if (ramp_mode == 2) return n - i;
-    if (ramp_mode == 3) return i + 1 <= n - i ? i + 1 : n - i;
-    return 1;
+    if (code < 1 || code > 9) return 1;
+    uint32_t direction = (code - 1) / 3, shape = (code - 1) % 3;
+    double a, b;
+    if (direction == 0) { a = i + 1; b = n; }
+    else if (direction == 1) { a = n - i; b = n; }
+    else { a = i + 1 <= n - i ? i + 1 : n - i; b = (n + 1) / 2; }
+    if (shape == 0) return (uint32_t)a;
+    double t = a / b, w = shape == 1 ? 256.0 * (3 * t * t - 2 * t * t * t) : 256.0 * exp(-4.0 * (1.0 - t));
+    long r = lround(w);
+    return r < 1 ? 1 : r > 256 ? 256 : (uint32_t)r;
 }
-static int ramp_of(const char *s) { return !strcmp(s, "up") ? 1 : !strcmp(s, "down") ? 2 : !strcmp(s, "both") ? 3 : 0; }
+static int use_firmware_weights;   /* checkramp: 1 = lexp_weight (only if `weights` reported differences) */
+static uint32_t want_weight(uint32_t i, uint32_t n)
+{
+    if (!ramp_mode) return 1;
+    return use_firmware_weights ? lexp_weight(ramp_mode, i, n) : reference_weight(ramp_mode, i, n);
+}
+static int ramp_of(const char *s)
+{
+    static const char *names[10] = {"", "up-linear", "up-smooth", "up-exp", "down-linear", "down-smooth", "down-exp",
+                                    "both-linear", "both-smooth", "both-exp"};
+    if (!strcmp(s, "up")) return 1;
+    if (!strcmp(s, "down")) return 4;
+    if (!strcmp(s, "both")) return 7;
+    for (int c = 1; c <= 9; ++c) if (!strcmp(s, names[c])) return c;
+    return 0;
+}
+static int weights_test(void)
+{
+    uint64_t compared = 0, differ = 0, per_code[10] = {0}; uint32_t worst = 0, first_code = 0, first_n = 0, first_i = 0;
+    for (uint32_t code = 1; code <= 9; ++code)
+        for (uint32_t n = 2; n <= 256; ++n) {
+            uint32_t sum = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t w = lexp_weight(code, i, n), r = reference_weight(code, i, n), d = w > r ? w - r : r - w;
+                ++compared; sum += w;
+                if (w < 1 || w > 256) { printf("weight %u out of range (code %u n %u i %u)\n", w, code, n, i); return 1; }
+                if (d) { ++per_code[code]; if (!differ) { first_code = code; first_n = n; first_i = i; } ++differ; if (d > worst) worst = d; }
+            }
+            if (sum > 65536) { printf("sum %u > 65536\n", sum); return 1; }
+        }
+    printf("weights: %llu compared, %llu differ from the double reference (largest difference %u", (unsigned long long)compared,
+           (unsigned long long)differ, worst);
+    if (differ) printf(", first: code %u n %u i %u", first_code, first_n, first_i);
+    printf(")\n  differences per code 1..9:");
+    for (uint32_t code = 1; code <= 9; ++code) printf(" %llu", (unsigned long long)per_code[code]);
+    printf("\n");
+    for (uint32_t code = 1; code <= 9; ++code) {          /* a 20-frame profile per ramp, for the docs */
+        printf("  code %u n=20:", code);
+        for (uint32_t i = 0; i < 20; ++i) printf(" %u", lexp_weight(code, i, 20));
+        printf("\n");
+    }
+    return worst > 1;
+}
 static int check(int argc, char **argv)
 {
     uint32_t inputs = (uint32_t)(argc - 4);
@@ -242,8 +294,7 @@ static int check(int argc, char **argv)
     }
     printf("output %ux%u, %llu samples differ from the rounded %s of %u inputs; corner sample %llu\n",
            n[0].width, n[0].height, (unsigned long long)diff,
-           median_mode ? "median" : ramp_mode == 1 ? "ramp-up mean" : ramp_mode == 2 ? "ramp-down mean" :
-           ramp_mode == 3 ? "ramp-both mean" : "mean", inputs,
+           median_mode ? "median" : ramp_mode ? "weighted mean" : "mean", inputs,
            (unsigned long long)clipped_ok);
     return diff != 0;
 }
@@ -257,7 +308,8 @@ int main(int argc, char **argv)
     if (!strcmp(argv[2], "fill")) return fill(argv[3]);
     if (!strcmp(argv[2], "check")) return check(argc, argv);
     if (!strcmp(argv[2], "checkmed")) { median_mode = 1; return check(argc, argv); }
-    if (!strcmp(argv[2], "checkramp")) { ramp_mode = ramp_of(argv[3]); if (!ramp_mode) return 2; return check(argc - 1, argv + 1); }
+    if (!strcmp(argv[2], "checkramp")) { ramp_mode = ramp_of(argv[3]); if (!ramp_mode) return 2; use_firmware_weights = getenv("FW_WEIGHTS") != 0; return check(argc - 1, argv + 1); }
+    if (!strcmp(argv[2], "weights")) return weights_test();
     psm_platform p; memset(&p, 0, sizeof p);
     p.allocate = h_alloc; p.release = h_free; p.open = h_open; p.read_at = h_read; p.create = h_create;
     p.write_at = h_write; p.close = h_close; p.exists = h_exists; p.rename = h_rename; p.remove = h_remove;
@@ -275,14 +327,15 @@ int main(int argc, char **argv)
         }
         if (row == 0xFFFFFFFFu || mean_row == 0xFFFFFFFFu) { printf("no ramp / mean row\n"); return 1; }
         uint32_t k = scan->order[row];
-        static const uint8_t want_ramp[5] = {1, 2, 3, 0, 1}; static const uint32_t want_count[5] = {1, 1, 1, 0, 1};
-        for (int step = 0; step < 5; ++step) {
+        static const uint8_t want_ramp[11] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1};
+        static const uint32_t want_count[11] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1};
+        for (int step = 0; step < 11; ++step) {
             psb_toggle(&b, row);
             int sel = (b.selected[k / 32] >> (k % 32)) & 1;
             printf("  OK %d: selected %d ramp %u count %u\n", step + 1, sel, b.ramp[k], b.selected_count);
             if (b.ramp[k] != want_ramp[step] || b.selected_count != want_count[step] || sel != (want_count[step] != 0)) bad = 1;
         }
-        psb_toggle(&b, row); psb_toggle(&b, mean_row);          /* ramp down + the mean of a series */
+        psb_toggle(&b, row); psb_toggle(&b, mean_row);          /* a ramp + the mean of a series */
         psb_select_unmerged(&b);                                 /* must drop ramp rows (and median rows) */
         for (uint32_t i = 0; i < scan->ngroups; ++i) if (b.ramp[i]) bad = 1;
         for (uint32_t i = 0; i < scan->ngroups; ++i) {
@@ -291,12 +344,13 @@ int main(int argc, char **argv)
         }
         printf("  select all unmerged: %u selected, no ramp or median row: %s\n", b.selected_count, bad ? "NO" : "yes");
         psb_select_unmerged(&b); memset(b.selected, 0, sizeof b.selected); memset(b.ramp, 0, sizeof b.ramp); b.selected_count = 0;
-        psb_toggle(&b, row); psb_toggle(&b, row); psb_toggle(&b, mean_row);
+        for (int q = 0; q < 5; ++q) psb_toggle(&b, row);         /* code 5: down smooth */
+        psb_toggle(&b, mean_row);
         if (psb_confirm(&b)) bad = 1;
         for (uint32_t i = 0; i < b.target_count; ++i) {
             uint32_t idx = b.targets[i] & PSM_TARGET_INDEX, r = b.targets[i] >> PSM_TARGET_RAMP_SHIFT;
             printf("  target %u: group %u kind %u ramp %u\n", i, idx, scan->groups[idx].kind, r);
-            if ((scan->groups[idx].kind == PSM_KIND_RAMP) != (r == 2) || (scan->groups[idx].kind != PSM_KIND_RAMP && r)) bad = 1;
+            if ((scan->groups[idx].kind == PSM_KIND_RAMP) != (r == 5) || (scan->groups[idx].kind != PSM_KIND_RAMP && r)) bad = 1;
         }
         /* the job refuses a ramp row without a ramp and another row with one */
         uint16_t t0 = (uint16_t)k, t1 = (uint16_t)(scan->order[mean_row] | 1u << PSM_TARGET_RAMP_SHIFT);
@@ -308,6 +362,24 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[2], "list") || !strcmp(argv[2], "runmed") || !strcmp(argv[2], "runramp")) {
         static const char *kinds[4] = {"shift", "mean", "median", "ramp"};
+        if (!strcmp(argv[2], "runramp") && argc > 3 && !strcmp(argv[3], "all")) {
+            /* every ramp of every series, one job per ramp code */
+            int worst = 0;
+            for (int c = 1; c <= 9; ++c) {
+                psm_scan *sc = calloc(1, sizeof *sc); uint16_t tg[PSM_SCAN_GROUPS]; uint32_t n = 0;
+                if (psm_scan_cards(&p, sc)) return 1;
+                for (uint32_t i = 0; i < sc->ngroups; ++i) {
+                    const psm_group *g = &sc->groups[sc->order[i]];
+                    if (g->kind == PSM_KIND_RAMP && !((g->merged >> (c - 1)) & 1) && psm_group_mergeable(g))
+                        tg[n++] = (uint16_t)(sc->order[i] | (uint32_t)c << PSM_TARGET_RAMP_SHIFT);
+                }
+                int st = n ? ps8_selected_job(&p, sc, tg, n, &s) : 0;
+                printf("ramp code %d: job status %d targets %u merged %u\n", c, st, n, n ? s.merged : 0);
+                if (st) worst = st;
+                free(sc);
+            }
+            return worst;
+        }
         int ramp = !strcmp(argv[2], "runramp") ? ramp_of(argc > 3 ? argv[3] : "") : 0;
         if (!strcmp(argv[2], "runramp") && !ramp) return 2;
         psm_scan *scan = calloc(1, sizeof *scan);

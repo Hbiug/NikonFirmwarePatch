@@ -892,7 +892,7 @@ static int camera_job(const psm_platform *p, uint32_t mode, const psm_scan *publ
             uint32_t index=chosen[i]&PSM_TARGET_INDEX,ramp=chosen[i]>>PSM_TARGET_RAMP_SHIFT;
             if(index>=s->ngroups||!psm_group_mergeable(&s->groups[index])){status=PSM_BAD_GROUP;goto finished;}
             /* a weighted mean needs its ramp, every other kind none */
-            if(s->groups[index].kind==PSM_KIND_RAMP?ramp<PSM_RAMP_UP||ramp>PSM_RAMP_BOTH:ramp!=0){status=PSM_BAD_PLAN;goto finished;}
+            if(s->groups[index].kind==PSM_KIND_RAMP?ramp<1||ramp>PSM_RAMP_CODES:ramp!=0){status=PSM_BAD_PLAN;goto finished;}
             for(uint32_t k=0;k<i;++k)if(index==targets[k]){status=PSM_BAD_GROUP;goto finished;}
             targets[i]=(uint16_t)index;ramps[i]=(uint8_t)ramp;
         }
@@ -937,8 +937,10 @@ static int camera_job(const psm_platform *p, uint32_t mode, const psm_scan *publ
             /* stack merge: bands shrink by themselves under memory pressure; no I/O worker, no retry */
             j->clock.platform=p;
             result=lexp_merge_group(p,s,g,j,&rows,ramps[i]);
-            lput(&l,g->kind==PSM_KIND_MEDIAN?"stack median":g->kind!=PSM_KIND_RAMP?"stack mean":
-                     ramps[i]==PSM_RAMP_UP?"stack ramp up":ramps[i]==PSM_RAMP_DOWN?"stack ramp down":"stack ramp both");
+            if(g->kind==PSM_KIND_RAMP){
+                static const char *const direction[4]={"","up ","down ","both "},*const shape[3]={"linear","smooth","exp"};
+                lput(&l,"stack ramp ");lput(&l,direction[PSM_RAMP_DIRECTION(ramps[i])]);lput(&l,shape[PSM_RAMP_SHAPE(ramps[i])]);
+            }else lput(&l,g->kind==PSM_KIND_MEDIAN?"stack median":"stack mean");
             lkey(&l,"target",i+1);
             lstatus(&l,result);log_times(&l,&j->times);lput(&l,"\n");
         }else

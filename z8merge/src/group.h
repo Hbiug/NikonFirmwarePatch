@@ -29,9 +29,21 @@ typedef struct {
 /* group kinds: pixel-shift group, stack series merged by mean, the same series merged by median, the same series
    merged by a weighted mean whose linear weight ramp (up, down or both) is chosen on the page */
 enum psm_kind {PSM_KIND_SHIFT=0, PSM_KIND_MEAN=1, PSM_KIND_MEDIAN=2, PSM_KIND_RAMP=3};
-/* ramp of a PSM_KIND_RAMP target: weights 1..n (up), n..1 (down), min(i+1, n-i) (both) for frames i = 0..n-1.
-   psm_merged_ref.kind of a ramp output: PSM_KIND_RAMP - 1 + ramp (3, 4, 5). */
-enum psm_ramp {PSM_RAMP_NONE=0, PSM_RAMP_UP=1, PSM_RAMP_DOWN=2, PSM_RAMP_BOTH=3};
+/* ramp of a PSM_KIND_RAMP target, 1..PSM_RAMP_CODES: direction (up, down, both) x shape (linear, smooth, exponential),
+   code = 3 * (direction - 1) + shape + 1, the order of the page's OK cycle. Frame i of n sits at a / b: up a = i+1,
+   b = n; down a = n-i, b = n; both a = min(i+1, n-i), b = (n+1)/2. Weights: linear a; smooth 256 * s(a/b) with
+   s(t) = 3t^2 - 2t^3; exponential 256 * exp(-4 (b-a)/b); rounded, at least 1, at most 256.
+   psm_merged_ref.kind of a ramp output: PSM_KIND_RAMP - 1 + code (3 .. 11). */
+enum psm_ramp_direction {PSM_RAMP_UP=1, PSM_RAMP_DOWN=2, PSM_RAMP_BOTH=3};
+enum psm_ramp_shape {PSM_SHAPE_LINEAR=0, PSM_SHAPE_SMOOTH=1, PSM_SHAPE_EXP=2};
+#define PSM_RAMP_NONE 0u
+#define PSM_RAMP_CODES 9u
+#define PSM_RAMP_CODE(direction, shape) (3u * ((direction) - 1u) + (shape) + 1u)
+#define PSM_RAMP_DIRECTION(code) (((code) - 1u) / 3u + 1u)
+#define PSM_RAMP_SHAPE(code) (((code) - 1u) % 3u)
+/* output name suffix per ramp code: _R + U/D/B + linear (k1 names: UP, DN, BT) / S(mooth) / E(xponential) */
+static const char psm_ramp_suffix[PSM_RAMP_CODES + 1u][5] = {
+    "", "_RUP", "_RUS", "_RUE", "_RDN", "_RDS", "_RDE", "_RBT", "_RBS", "_RBE"};
 /* a selected-job target: the group index, and the ramp of a PSM_KIND_RAMP group in the bits above it */
 #define PSM_TARGET_INDEX 0x0FFFu
 #define PSM_TARGET_RAMP_SHIFT 12u
@@ -49,7 +61,8 @@ typedef struct { uint16_t dir; uint8_t kind; char stem[13]; } psm_merged_ref;
 typedef struct {
     uint32_t start, group, count, mask;
     uint8_t card;                      /* 'A' or 'B' */
-    uint8_t duplicate, merged;         /* PSM_KIND_RAMP: bit ramp-1 per ramp already merged */
+    uint8_t duplicate;
+    uint16_t merged;                   /* PSM_KIND_RAMP: bit code-1 per ramp already merged */
     uint8_t status;                    /* first refusal of a frame of this group, 0 if none */
     uint8_t kind;                      /* psm_kind */
     char time[20];

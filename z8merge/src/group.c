@@ -136,7 +136,7 @@ static int greject(int st,uint32_t site,uint32_t first,uint32_t second,const cha
 }
 /* PS7: <stem>_MERGED.NEFX or <stem>_MERGED_<n>.NEFX, n = 2..99 without a leading zero (PS1 choose_output); the stem
    of an 8.3 NEF name has 1..8 characters. Stack merge: <stem>_AVG[_n].NEF (mean), <stem>_MED[_n].NEF (median) and
-   <stem>_RUP / _RDN / _RBT[_n].NEF (weighted mean, ramp up / down / both).
+   <stem>_R<direction><shape>[_n].NEF (weighted mean, psm_ramp_suffix).
    Returns the stem length and sets the kind, 0 for any other name. */
 static unsigned gmerged(const char *name,unsigned n,uint8_t *kind) {
     unsigned e;const char *tail;unsigned tail_length;
@@ -151,10 +151,12 @@ static unsigned gmerged(const char *name,unsigned n,uint8_t *kind) {
     if(tail){if(!gieq(name+e-tail_length,tail,tail_length))return 0;}
     else if(gieq(name+e-4,"_AVG",4))*kind=PSM_KIND_MEAN;
     else if(gieq(name+e-4,"_MED",4))*kind=PSM_KIND_MEDIAN;
-    else if(gieq(name+e-4,"_RUP",4))*kind=PSM_KIND_RAMP-1+PSM_RAMP_UP;
-    else if(gieq(name+e-4,"_RDN",4))*kind=PSM_KIND_RAMP-1+PSM_RAMP_DOWN;
-    else if(gieq(name+e-4,"_RBT",4))*kind=PSM_KIND_RAMP-1+PSM_RAMP_BOTH;
-    else return 0;
+    else {
+        unsigned code=0;
+        for(unsigned c=1;c<=PSM_RAMP_CODES&&!code;++c)if(gieq(name+e-4,psm_ramp_suffix[c],4))code=c;
+        if(!code)return 0;
+        *kind=(uint8_t)(PSM_KIND_RAMP-1+code);
+    }
     e-=tail_length;return e>=1&&e<=8?e:0;
 }
 typedef struct {psm_scan *s;psm_entry *entries;uint32_t count,capacity,overflow,dirs;uint16_t dir;} glist;
@@ -361,7 +363,7 @@ int psm_scan_cards(const psm_platform *p,psm_scan *s) {
         for(uint32_t k=0;k<s->nmerged;++k){
             const psm_merged_ref *m=&s->merged[k];
             if(m->dir!=f->dir||glen(m->stem)!=stem||!gieq(m->stem,f->name,stem))continue;
-            if(g->kind==PSM_KIND_RAMP){if(m->kind>=PSM_KIND_RAMP&&m->kind<PSM_KIND_RAMP+3)g->merged|=(uint8_t)(1u<<(m->kind-PSM_KIND_RAMP));}
+            if(g->kind==PSM_KIND_RAMP){if(m->kind>=PSM_KIND_RAMP&&m->kind<PSM_KIND_RAMP+PSM_RAMP_CODES)g->merged|=(uint16_t)(1u<<(m->kind-PSM_KIND_RAMP));}
             else if(m->kind==g->kind)g->merged=1;
         }
     }

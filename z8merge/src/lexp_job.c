@@ -86,7 +86,7 @@ static int lexp_write(void *context, const uint8_t *data, uint32_t bytes)
     return 0;
 }
 
-/* <folder>\<first frame's stem><suffix>.NEF (_AVG mean, _MED median, _RUP / _RDN / _RBT weighted mean), else
+/* <folder>\<first frame's stem><suffix>.NEF (_AVG mean, _MED median, psm_ramp_suffix weighted mean), else
    _2 .. _99; the temporary name is <folder>\LEXP_TMP.TMP */
 static int lexp_names(card_job *j, const psm_platform *p, char *temporary, const char *avg)
 {
@@ -182,12 +182,44 @@ static void lexp_median_row(const uint16_t *values, uint32_t rows, uint32_t r, u
     }
 }
 
-/* Linear weight of frame i (0-based) of n for a ramp: up 1..n, down n..1, both min(i+1, n-i); 1 without a ramp.
-   The sum of the weights is at most 256*257/2 = 32896, so a 14-bit (even 16-bit) weighted sum fits 32 bits. */
+/* 65536 * exp(-4 j / 64), j = 0..64: the exponential ramp, interpolated linearly between entries */
+static const uint32_t lexp_exp_table[65] = {
+    65536, 61565, 57835, 54331, 51039, 47947, 45042, 42313, 39750, 37341, 35079, 32954, 30957, 29081, 27319, 25664,
+    24109, 22649, 21276, 19987, 18776, 17639, 16570, 15566, 14623, 13737, 12905, 12123, 11388, 10698, 10050, 9441,
+    8869, 8332, 7827, 7353, 6907, 6489, 6096, 5726, 5380, 5054, 4747, 4460, 4190, 3936, 3697, 3473,
+    3263, 3065, 2879, 2705, 2541, 2387, 2243, 2107, 1979, 1859, 1746, 1641, 1541, 1448, 1360, 1278, 1200};
+
+/* Weight of frame i (0-based) of n for a ramp code (group.h: psm_ramp); 1 without a ramp. Integer only (the unit is
+   built with -mgeneral-regs-only). Every weight is 1..256, so the sum of at most 256 weights is at most 65536 and a
+   weighted sum of 16-bit samples (65536 * 65535) still fits 32 bits. */
 static uint32_t lexp_weight(uint32_t ramp, uint32_t i, uint32_t n)
 {
-    uint32_t up = i + 1, down = n - i;
-    return ramp == PSM_RAMP_UP ? up : ramp == PSM_RAMP_DOWN ? down : ramp == PSM_RAMP_BOTH ? (up < down ? up : down) : 1;
+    uint32_t a, b, w;
+    if (ramp < 1 || ramp > PSM_RAMP_CODES || i >= n)
+        return 1;
+    switch (PSM_RAMP_DIRECTION(ramp)) {
+    case PSM_RAMP_UP: a = i + 1; b = n; break;
+    case PSM_RAMP_DOWN: a = n - i; b = n; break;
+    default: a = i + 1 < n - i ? i + 1 : n - i; b = (n + 1) / 2; break;
+    }
+    switch (PSM_RAMP_SHAPE(ramp)) {
+    case PSM_SHAPE_LINEAR:
+        return a;                             /* k1's linear weights, unchanged */
+    case PSM_SHAPE_SMOOTH: {
+        /* 256 * (3 a^2 b - 2 a^3) / b^3, rounded */
+        uint64_t num = (uint64_t)a * a * (3u * b - 2u * a), den = (uint64_t)b * b * b;
+        w = (uint32_t)((256u * num + den / 2u) / den);
+        break;
+    }
+    default: {
+        /* 256 * exp(-4 (b - a) / b): position in 1/256 steps of the 64 table intervals */
+        uint32_t p = (uint32_t)(((uint64_t)(b - a) * 64u * 256u) / b), j = p >> 8, f = p & 255u;
+        uint32_t v = (lexp_exp_table[j] * (256u - f) + lexp_exp_table[j + 1u] * f + 128u) >> 8;
+        w = (v * 256u + 32768u) >> 16;
+        break;
+    }
+    }
+    return w < 1 ? 1 : w > 256 ? 256 : w;
 }
 
 /* Rounded (weighted) mean: (sum + n/2) / n, n the frame count or the sum of the weights. */
@@ -231,7 +263,7 @@ static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_
     }
     if (n < LEXP_MIN_FRAMES || n > (median ? LEXP_MEDIAN_MAX : LEXP_MAX_FRAMES) || g->kind == PSM_KIND_SHIFT)
         return PSM_BAD_GROUP;
-    if (g->kind == PSM_KIND_RAMP ? ramp < PSM_RAMP_UP || ramp > PSM_RAMP_BOTH : ramp != 0)
+    if (g->kind == PSM_KIND_RAMP ? ramp < 1 || ramp > PSM_RAMP_CODES : ramp != 0)
         return PSM_BAD_PLAN;
     for (uint32_t i = 0; i < n; ++i)
         weights += lexp_weight(ramp, i, n);
@@ -310,8 +342,7 @@ static int lexp_merge_group(const psm_platform *p, const psm_scan *s, const psm_
     width = j->nefs[0].width;
     height = j->nefs[0].height;
     PSM_PHASE(p, PSM_PHASE_NAME, 0, 0);
-    status = lexp_names(j, p, temporary, median ? "_MED" : ramp == PSM_RAMP_UP ? "_RUP" : ramp == PSM_RAMP_DOWN ?
-                        "_RDN" : ramp == PSM_RAMP_BOTH ? "_RBT" : "_AVG");
+    status = lexp_names(j, p, temporary, median ? "_MED" : ramp ? psm_ramp_suffix[ramp] : "_AVG");
     if (status) goto finished;
     if (p->exists(p->context, temporary)) {
         p->remove(p->context, temporary);
